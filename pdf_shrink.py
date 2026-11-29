@@ -38,7 +38,7 @@ except ImportError:
 
 
 APP_NAME = "PDF Shrink"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 APP_EDITION = "广西瀛桂律师事务所专用版"
 APP_AUTHOR = "唐学智"
 APP_COPYRIGHT = "Copyright © 2026 唐学智 版权所有"
@@ -60,19 +60,50 @@ PRESET_LABELS = {
     "print": "印刷级",
 }
 
+# 输出安全策略
+SECURITY_REMOVE = "remove"  # 移除打开密码与权限限制
+SECURITY_KEEP = "keep"  # 尽量保留原加密状态
+SECURITY_SET = "set"  # 为输出设置新的打开密码
+
+SECURITY_LABELS = {
+    SECURITY_REMOVE: "移除密码与权限限制",
+    SECURITY_KEEP: "保留原文件密码",
+    SECURITY_SET: "设置新密码",
+}
+
 OUT_DIR_PLACEHOLDER = "留空则默认输出到源文件所在目录"
+
+# 判断是否拥有打印/修改/复制/批注等核心权限
+_CORE_PERMISSIONS = (
+    pymupdf.PDF_PERM_PRINT
+    | pymupdf.PDF_PERM_MODIFY
+    | pymupdf.PDF_PERM_COPY
+    | pymupdf.PDF_PERM_ANNOTATE
+)
 
 
 @dataclass
 class CompressOptions:
     quality: int = 72
     dpi: int = 150
-    mode: str = "smart"  # smart | rebuild
+    mode: str = "smart"  # smart | rebuild | security
     grayscale: bool = False
     remove_metadata: bool = True
     page_from: Optional[int] = None  # 1-based inclusive
     page_to: Optional[int] = None
-    password: str = ""
+    password: str = ""  # 打开加密原 PDF 的密码（非输出密码）
+    security: str = SECURITY_REMOVE  # remove | keep | set
+    new_password: str = ""  # security=set 时的输出打开密码
+    allow_print: bool = True  # security=set 时是否允许打印
+    allow_copy: bool = True  # security=set 时是否允许复制
+
+
+@dataclass
+class PdfSecurityInfo:
+    needs_password: bool = False
+    has_encryption: bool = False
+    has_restrictions: bool = False
+    label: str = ""  # "", "需密码", "权限限制"
 
 
 @dataclass
@@ -84,6 +115,7 @@ class CompressResult:
     compressed_size: int
     skipped: bool = False
     message: str = ""
+    security_note: str = ""
 
     @property
     def ratio(self) -> float:
@@ -115,13 +147,83 @@ def apply_preset(name: str) -> tuple[int, int]:
     return quality, dpi
 
 
+class PasswordRequiredError(ValueError):
+    """源 PDF 需要打开密码，但当前密码为空或错误。"""
+
+    def __init__(self, path: Path, wrong_password: bool = False):
+        self.path = Path(path)
+        self.wrong_password = wrong_password
+        if wrong_password:
+            msg = f"密码不正确: {self.path.name}"
+        else:
+            msg = f"PDF 已加密，请提供打开密码: {self.path.name}"
+        super().__init__(msg)
+
+
+def _has_full_permissions(permissions: int) -> bool:
+    return (permissions & _CORE_PERMISSIONS) == _CORE_PERMISSIONS
+
+
 def _open_doc(path: Path, password: str = "") -> pymupdf.Document:
     doc = pymupdf.open(path)
-    if doc.is_encrypted:
-        if not password or not doc.authenticate(password):
+    if doc.needs_pass:
+        if not password:
             doc.close()
-            raise ValueError(f"PDF 已加密，请提供正确密码: {path.name}")
+            raise PasswordRequiredError(path, wrong_password=False)
+        auth = doc.authenticate(password)
+        if not auth:
+            doc.close()
+            raise PasswordRequiredError(path, wrong_password=True)
     return doc
+
+
+def inspect_pdf_security(path: str | Path, password: str = "") -> PdfSecurityInfo:
+    """快速检测 PDF 是否需要打开密码、是否有加密/权限限制（不抛异常）。"""
+    path = Path(path)
+    try:
+        doc = pymupdf.open(path)
+    except Exception:
+        return PdfSecurityInfo()
+
+    try:
+        if doc.needs_pass:
+            if password and doc.authenticate(password):
+                restricted = not _has_full_permissions(doc.permissions)
+                return PdfSecurityInfo(
+                    needs_password=True,
+                    has_encryption=True,
+                    has_restrictions=restricted,
+                    label="需密码",
+                )
+            return PdfSecurityInfo(
+                needs_password=True,
+                has_encryption=True,
+                has_restrictions=False,
+                label="需密码",
+            )
+
+        enc = (doc.metadata or {}).get("encryption")
+        has_enc = bool(enc)
+        restricted = has_enc and not _has_full_permissions(doc.permissions)
+        if restricted:
+            return PdfSecurityInfo(
+                needs_password=False,
+                has_encryption=True,
+                has_restrictions=True,
+                label="权限限制",
+            )
+        if has_enc:
+            return PdfSecurityInfo(
+                needs_password=False,
+                has_encryption=True,
+                has_restrictions=False,
+                label="已加密",
+            )
+        return PdfSecurityInfo()
+    except Exception:
+        return PdfSecurityInfo()
+    finally:
+        doc.close()
 
 
 def _page_range(doc: pymupdf.Document, options: CompressOptions) -> range:
@@ -131,6 +233,98 @@ def _page_range(doc: pymupdf.Document, options: CompressOptions) -> range:
     start = max(0, min(start, total - 1))
     end = max(start + 1, min(end, total))
     return range(start, end)
+
+
+def _page_range_changed(doc: pymupdf.Document, options: CompressOptions) -> bool:
+    pages = list(_page_range(doc, options))
+    return len(pages) != doc.page_count
+
+
+def _set_permissions_flags(allow_print: bool, allow_copy: bool) -> int:
+    perms = (
+        pymupdf.PDF_PERM_ACCESSIBILITY
+        | pymupdf.PDF_PERM_ANNOTATE
+        | pymupdf.PDF_PERM_FORM
+        | pymupdf.PDF_PERM_ASSEMBLE
+        | pymupdf.PDF_PERM_MODIFY
+    )
+    if allow_print:
+        perms |= pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_PRINT_HQ
+    if allow_copy:
+        perms |= pymupdf.PDF_PERM_COPY
+    return perms
+
+
+def _save_encryption_kwargs(
+    options: CompressOptions,
+    *,
+    source_had_encryption: bool,
+    can_keep_inplace: bool,
+    open_password: str,
+) -> tuple[dict, str]:
+    """
+    返回 (save 关键字参数, 安全处理说明)。
+    can_keep_inplace=True 表示正在对原文档就地保存，可用 PDF_ENCRYPT_KEEP。
+    """
+    security = options.security or SECURITY_REMOVE
+
+    if security == SECURITY_SET:
+        new_pw = options.new_password or ""
+        if not new_pw:
+            raise ValueError("已选择「设置新密码」，但未填写输出密码")
+        perms = _set_permissions_flags(options.allow_print, options.allow_copy)
+        # owner 必须与 user 不同，否则用打开密码认证后会获得全部权限，
+        # 「允许打印/复制」勾选将形同虚设。
+        owner_pw = new_pw + "\x1fpdfshrink-owner"
+        note = "已为输出文件设置打开密码（AES-256）"
+        if not options.allow_print or not options.allow_copy:
+            denied = []
+            if not options.allow_print:
+                denied.append("打印")
+            if not options.allow_copy:
+                denied.append("复制")
+            note += f"（已限制：{'/'.join(denied)}）"
+        return (
+            {
+                "encryption": pymupdf.PDF_ENCRYPT_AES_256,
+                "user_pw": new_pw,
+                "owner_pw": owner_pw,
+                "permissions": perms,
+            },
+            note,
+        )
+
+    if security == SECURITY_KEEP:
+        if can_keep_inplace and source_had_encryption:
+            return (
+                {"encryption": pymupdf.PDF_ENCRYPT_KEEP},
+                "已保留原文件加密状态",
+            )
+        if open_password:
+            # 重建/拷贝页面后无法使用 KEEP，用已知打开密码重新加密
+            return (
+                {
+                    "encryption": pymupdf.PDF_ENCRYPT_AES_256,
+                    "user_pw": open_password,
+                    "owner_pw": open_password,
+                    "permissions": _set_permissions_flags(True, True),
+                },
+                "已用原打开密码重新加密输出（重建模式下无法原样保留权限密码）",
+            )
+        if source_had_encryption:
+            return (
+                {"encryption": pymupdf.PDF_ENCRYPT_NONE},
+                "原文件仅有权限限制且无打开密码，重建后无法保留限制，已输出无限制文件",
+            )
+        return ({"encryption": pymupdf.PDF_ENCRYPT_NONE}, "原文件无加密，输出保持无密码")
+
+    # remove
+    if source_had_encryption:
+        return (
+            {"encryption": pymupdf.PDF_ENCRYPT_NONE},
+            "已移除打开密码与权限限制",
+        )
+    return ({"encryption": pymupdf.PDF_ENCRYPT_NONE}, "原文件无加密")
 
 
 def _pil_to_jpeg_bytes(img: Image.Image, quality: int, grayscale: bool) -> bytes:
@@ -245,6 +439,16 @@ def _strip_metadata(doc: pymupdf.Document) -> None:
         pass
 
 
+def _default_suffix(options: CompressOptions) -> str:
+    if options.mode == "security":
+        if options.security == SECURITY_SET:
+            return "_encrypted"
+        if options.security == SECURITY_REMOVE:
+            return "_unlocked"
+        return "_secured"
+    return "_compressed"
+
+
 def compress_pdf(
     input_path: str | Path,
     output_path: str | Path | None = None,
@@ -253,6 +457,13 @@ def compress_pdf(
 ) -> CompressResult:
     """压缩单个 PDF。未指定 output_path 时默认输出到源文件所在目录。"""
     options = options or CompressOptions()
+    if options.security not in (SECURITY_REMOVE, SECURITY_KEEP, SECURITY_SET):
+        raise ValueError(f"未知安全策略: {options.security}")
+    if options.mode not in ("smart", "rebuild", "security"):
+        raise ValueError(f"未知模式: {options.mode}")
+    if options.security == SECURITY_SET and not options.new_password:
+        raise ValueError("已选择「设置新密码」，但未填写输出密码")
+
     input_path = Path(input_path).expanduser().resolve()
     if not input_path.is_file():
         raise FileNotFoundError(f"找不到文件: {input_path}")
@@ -260,44 +471,93 @@ def compress_pdf(
         raise ValueError(f"不是 PDF 文件: {input_path}")
 
     if output_path is None:
-        output_path = input_path.with_name(f"{input_path.stem}_compressed.pdf")
+        output_path = input_path.with_name(
+            f"{input_path.stem}{_default_suffix(options)}.pdf"
+        )
     else:
         output_path = Path(output_path).expanduser().resolve()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     original_size = input_path.stat().st_size
+    open_password = options.password or ""
 
     if progress:
         progress(0.02, "打开文档…")
 
-    src = _open_doc(input_path, options.password)
+    src = _open_doc(input_path, open_password)
+    out_doc: Optional[pymupdf.Document] = None
+    close_out_separately = False
     try:
+        # 认证后才能可靠读取 encryption / permissions
+        meta_enc = (src.metadata or {}).get("encryption")
+        source_had_encryption = bool(meta_enc) or bool(src.needs_pass)
+        source_had_restrictions = source_had_encryption and not _has_full_permissions(
+            src.permissions
+        )
+        page_count_before = src.page_count
+        range_changed = _page_range_changed(src, options)
+
+        # 是否必须写出新文件（即使体积未变小也不能回退复制原文件）
+        must_rewrite = (
+            options.mode == "security"
+            or options.mode == "rebuild"
+            or options.grayscale
+            or range_changed
+            or options.security == SECURITY_SET
+            or (
+                options.security == SECURITY_REMOVE
+                and (source_had_encryption or source_had_restrictions)
+            )
+        )
+
+        inplace = False  # 是否对 src 就地修改后保存（可完美 KEEP）
+
         if options.mode == "rebuild":
             if progress:
                 progress(0.05, "栅格化重建…")
             out_doc = _rebuild_from_pages(src, options, progress)
+            close_out_separately = True
+        elif options.mode == "security":
+            if progress:
+                progress(0.05, "处理密码/权限…")
+            if range_changed:
+                pages = list(_page_range(src, options))
+                src.select(pages)
+            out_doc = src
+            inplace = True
+            if progress:
+                progress(0.85, "准备写入…")
         else:
+            # smart：就地压缩图像，保留书签/目录，并支持 ENCRYPT_KEEP
             if progress:
                 progress(0.05, "智能压缩图像…")
-            pages = list(_page_range(src, options))
-            out_doc = pymupdf.open()
-            if len(pages) != src.page_count:
-                out_doc.insert_pdf(src, from_page=pages[0], to_page=pages[-1])
-            else:
-                out_doc.insert_pdf(src)
-
+            if range_changed:
+                pages = list(_page_range(src, options))
+                src.select(pages)
+            out_doc = src
+            inplace = True
             total = out_doc.page_count
             for i in range(total):
                 _compress_images_on_page(out_doc[i], options)
                 if progress:
                     progress(
-                        0.05 + 0.85 * (i + 1) / total,
+                        0.05 + 0.85 * (i + 1) / max(total, 1),
                         f"压缩页面 {i + 1}/{total}",
                     )
+
+        assert out_doc is not None
 
         if options.remove_metadata:
             _strip_metadata(out_doc)
 
+        enc_kwargs, security_note = _save_encryption_kwargs(
+            options,
+            source_had_encryption=source_had_encryption,
+            can_keep_inplace=inplace,
+            open_password=open_password,
+        )
+
+        pages_written = out_doc.page_count
         tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
         if progress:
             progress(0.92, "写入文件…")
@@ -308,11 +568,19 @@ def compress_pdf(
             deflate=True,
             clean=True,
             pretty=False,
+            **enc_kwargs,
         )
-        out_doc.close()
+        if close_out_separately:
+            out_doc.close()
+            out_doc = None
 
         compressed_size = tmp_path.stat().st_size
-        if compressed_size >= original_size and options.mode == "smart":
+        can_skip_copy = (
+            compressed_size >= original_size
+            and options.mode == "smart"
+            and not must_rewrite
+        )
+        if can_skip_copy:
             tmp_path.unlink(missing_ok=True)
             if input_path.resolve() != output_path.resolve():
                 shutil.copy2(input_path, output_path)
@@ -323,26 +591,34 @@ def compress_pdf(
                 output_path=output_path
                 if input_path.resolve() != output_path.resolve()
                 else input_path,
-                pages=src.page_count,
+                pages=page_count_before,
                 original_size=original_size,
                 compressed_size=original_size,
                 skipped=True,
                 message="压缩后体积未减小，已保留原文件内容",
+                security_note="已原样保留（含原加密状态）",
             )
 
         tmp_path.replace(output_path)
         if progress:
             progress(1.0, "完成")
 
+        msg = "安全处理完成" if options.mode == "security" else "压缩成功"
         return CompressResult(
             input_path=input_path,
             output_path=output_path,
-            pages=src.page_count,
+            pages=pages_written,
             original_size=original_size,
             compressed_size=output_path.stat().st_size,
-            message="压缩成功",
+            message=msg,
+            security_note=security_note,
         )
     finally:
+        if close_out_separately and out_doc is not None:
+            try:
+                out_doc.close()
+            except Exception:
+                pass
         src.close()
 
 
@@ -820,17 +1096,46 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-m",
         "--mode",
-        choices=["smart", "rebuild"],
+        choices=["smart", "rebuild", "security"],
         default="smart",
-        help="smart=智能压缩图像（保留文字可选中）；rebuild=整页重绘（扫描件更有效）",
+        help="smart=智能压缩图像；rebuild=整页重绘；security=仅处理密码/权限（不压缩画质）",
     )
     parser.add_argument("-g", "--grayscale", action="store_true", help="转为灰度以进一步减小体积")
     parser.add_argument("--keep-metadata", action="store_true", help="保留元数据")
     parser.add_argument("--from-page", type=int, dest="page_from", help="起始页（从 1 开始）")
     parser.add_argument("--to-page", type=int, dest="page_to", help="结束页（含）")
-    parser.add_argument("--password", default="", help="加密 PDF 的密码")
+    parser.add_argument(
+        "--password",
+        default="",
+        help="打开加密原 PDF 的密码（不是给输出设置密码）",
+    )
+    parser.add_argument(
+        "--security",
+        choices=[SECURITY_REMOVE, SECURITY_KEEP, SECURITY_SET],
+        default=SECURITY_REMOVE,
+        help="输出安全策略：remove=移除密码与限制（默认）；keep=保留原加密；set=设置新密码",
+    )
+    parser.add_argument(
+        "--set-password",
+        default="",
+        help="为输出 PDF 设置打开密码（需配合 --security set）",
+    )
+    parser.add_argument(
+        "--deny-print",
+        action="store_true",
+        help="设置新密码时禁止打印（仅 --security set）",
+    )
+    parser.add_argument(
+        "--deny-copy",
+        action="store_true",
+        help="设置新密码时禁止复制（仅 --security set）",
+    )
     parser.add_argument("-r", "--recursive", action="store_true", help="递归扫描目录中的 PDF")
-    parser.add_argument("--suffix", default="_compressed", help="批量输出文件名后缀")
+    parser.add_argument(
+        "--suffix",
+        default="",
+        help="批量输出文件名后缀（默认按模式自动：_compressed / _unlocked / _encrypted）",
+    )
     parser.add_argument("--gui", action="store_true", help="启动图形界面")
     parser.add_argument(
         "-v",
@@ -848,6 +1153,15 @@ def run_cli(args: argparse.Namespace) -> int:
     if args.dpi is not None:
         dpi = max(36, min(600, args.dpi))
 
+    security = args.security or SECURITY_REMOVE
+    new_password = args.set_password or ""
+    if security == SECURITY_SET and not new_password:
+        print("错误: 使用 --security set 时必须通过 --set-password 指定输出密码。")
+        return 1
+    if new_password and security != SECURITY_SET:
+        # 用户只写了 --set-password，自动切换到 set
+        security = SECURITY_SET
+
     options = CompressOptions(
         quality=quality,
         dpi=dpi,
@@ -857,7 +1171,12 @@ def run_cli(args: argparse.Namespace) -> int:
         page_from=args.page_from,
         page_to=args.page_to,
         password=args.password or "",
+        security=security,
+        new_password=new_password,
+        allow_print=not args.deny_print,
+        allow_copy=not args.deny_copy,
     )
+    suffix = args.suffix or _default_suffix(options)
 
     pdfs = collect_pdfs(args.inputs, recursive=args.recursive)
     if not pdfs:
@@ -879,7 +1198,7 @@ def run_cli(args: argparse.Namespace) -> int:
             else:
                 out_dir = output_arg
             out = default_output_for(
-                pdf, out_dir, suffix=args.suffix, used_outputs=used_outputs
+                pdf, out_dir, suffix=suffix, used_outputs=used_outputs
             )
 
         print(f"[{idx}/{len(pdfs)}] {pdf.name}")
@@ -901,6 +1220,8 @@ def run_cli(args: argparse.Namespace) -> int:
                     f"  → {human_size(result.original_size)} → {human_size(result.compressed_size)} "
                     f"(减小 {result.ratio * 100:.1f}%) → {result.output_path}"
                 )
+            if result.security_note:
+                print(f"  → 安全: {result.security_note}")
         except Exception as e:
             print()
             print(f"  ✗ 失败: {e}")
@@ -945,15 +1266,16 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
 
     root = tkdnd_mod.Tk() if tkdnd_mod else tk.Tk()
     root.title(f"{APP_NAME} v{APP_VERSION} — {APP_EDITION}")
-    root.minsize(680, 610)
-    root.geometry("780x690")
+    root.minsize(720, 700)
+    root.geometry("820x760")
 
     def show_about() -> None:
         messagebox.showinfo(
             f"关于 {APP_NAME}",
             f"{APP_NAME} v{APP_VERSION}\n"
             f"{APP_EDITION}\n\n"
-            "轻量、高清晰度 PDF 压缩工具，支持直接拖入 PDF 文件或文件夹。\n\n"
+            "轻量、高清晰度 PDF 压缩工具，支持直接拖入 PDF 文件或文件夹。\n"
+            "可移除/保留/设置 PDF 打开密码与权限限制。\n\n"
             f"{APP_COPYRIGHT}\n"
             f"作者：{APP_AUTHOR}｜保留所有权利。",
             parent=root,
@@ -966,6 +1288,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             pass
 
     files: list[Path] = []
+    file_security: dict[Path, PdfSecurityInfo] = {}
+    remembered_passwords: list[str] = []  # 会话内记住的打开密码（不落盘）
     last_output_dir: Optional[Path] = None
     busy = tk.BooleanVar(value=False)
 
@@ -1056,7 +1380,14 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     dpi_var = tk.IntVar(value=150)
     gray_var = tk.BooleanVar(value=False)
     meta_var = tk.BooleanVar(value=True)
-    password_var = tk.StringVar(value="")
+    open_password_var = tk.StringVar(value="")
+    show_open_pw_var = tk.BooleanVar(value=False)
+    security_var = tk.StringVar(value=SECURITY_REMOVE)
+    new_password_var = tk.StringVar(value="")
+    new_password2_var = tk.StringVar(value="")
+    show_new_pw_var = tk.BooleanVar(value=False)
+    allow_print_var = tk.BooleanVar(value=True)
+    allow_copy_var = tk.BooleanVar(value=True)
     out_dir_var = tk.StringVar(value="")
     out_dir_is_placeholder = True
 
@@ -1095,31 +1426,147 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     ttk.Label(row2, text="模式:").pack(side=tk.LEFT)
     ttk.Radiobutton(
         row2, text="智能压缩（保留可选中文字）", variable=mode_var, value="smart"
-    ).pack(side=tk.LEFT, padx=(4, 14))
+    ).pack(side=tk.LEFT, padx=(4, 10))
     ttk.Radiobutton(
-        row2, text="整页重绘（扫描件更有效）", variable=mode_var, value="rebuild"
+        row2, text="整页重绘（扫描件）", variable=mode_var, value="rebuild"
+    ).pack(side=tk.LEFT, padx=(0, 10))
+    ttk.Radiobutton(
+        row2, text="仅处理密码（不压缩画质）", variable=mode_var, value="security"
     ).pack(side=tk.LEFT)
 
     row3 = ttk.Frame(opt)
     row3.pack(fill=tk.X, pady=(6, 0))
     ttk.Label(row3, text="JPEG 质量:").pack(side=tk.LEFT)
-    ttk.Spinbox(row3, from_=1, to=95, textvariable=quality_var, width=5).pack(
-        side=tk.LEFT, padx=(4, 14)
-    )
+    quality_spin = ttk.Spinbox(row3, from_=1, to=95, textvariable=quality_var, width=5)
+    quality_spin.pack(side=tk.LEFT, padx=(4, 14))
     ttk.Label(row3, text="DPI:").pack(side=tk.LEFT)
-    ttk.Spinbox(row3, from_=36, to=600, textvariable=dpi_var, width=5).pack(
-        side=tk.LEFT, padx=(4, 14)
-    )
-    ttk.Checkbutton(row3, text="灰度", variable=gray_var).pack(
-        side=tk.LEFT, padx=(0, 12)
-    )
+    dpi_spin = ttk.Spinbox(row3, from_=36, to=600, textvariable=dpi_var, width=5)
+    dpi_spin.pack(side=tk.LEFT, padx=(4, 14))
+    gray_chk = ttk.Checkbutton(row3, text="灰度", variable=gray_var)
+    gray_chk.pack(side=tk.LEFT, padx=(0, 12))
     ttk.Checkbutton(row3, text="清除元数据", variable=meta_var).pack(
         side=tk.LEFT, padx=(0, 14)
     )
-    ttk.Label(row3, text="密码:").pack(side=tk.LEFT)
-    ttk.Entry(row3, textvariable=password_var, show="*", width=11).pack(
-        side=tk.LEFT, padx=(4, 0)
+
+    # ---- 安全选项 ----
+    sec = ttk.LabelFrame(opt, text="密码与安全", padding=6)
+    sec.pack(fill=tk.X, pady=(8, 0))
+
+    sec_row1 = ttk.Frame(sec)
+    sec_row1.pack(fill=tk.X)
+    ttk.Label(sec_row1, text="打开密码:").pack(side=tk.LEFT)
+    open_pw_entry = ttk.Entry(
+        sec_row1, textvariable=open_password_var, show="*", width=14
     )
+    open_pw_entry.pack(side=tk.LEFT, padx=(4, 4))
+
+    def toggle_open_pw_visibility() -> None:
+        open_pw_entry.configure(show="" if show_open_pw_var.get() else "*")
+
+    ttk.Checkbutton(
+        sec_row1,
+        text="显示",
+        variable=show_open_pw_var,
+        command=toggle_open_pw_visibility,
+    ).pack(side=tk.LEFT, padx=(0, 12))
+    ttk.Label(
+        sec_row1,
+        text="（仅用于解锁已加密的原 PDF，不会写入输出）",
+        foreground="#666666",
+    ).pack(side=tk.LEFT)
+
+    sec_row2 = ttk.Frame(sec)
+    sec_row2.pack(fill=tk.X, pady=(6, 0))
+    ttk.Label(sec_row2, text="输出安全:").pack(side=tk.LEFT)
+    security_keys = [SECURITY_REMOVE, SECURITY_KEEP, SECURITY_SET]
+    security_items = [SECURITY_LABELS[k] for k in security_keys]
+    security_display_var = tk.StringVar(value=SECURITY_LABELS[SECURITY_REMOVE])
+    security_combo = ttk.Combobox(
+        sec_row2,
+        textvariable=security_display_var,
+        values=security_items,
+        state="readonly",
+        width=22,
+    )
+    security_combo.pack(side=tk.LEFT, padx=(4, 8))
+    security_combo.current(0)
+
+    security_hint = tk.StringVar(
+        value="压缩后输出无密码、无打印/复制限制的文件（适合分享）"
+    )
+    ttk.Label(sec_row2, textvariable=security_hint, foreground="#555555").pack(
+        side=tk.LEFT
+    )
+
+    set_pw_frame = ttk.Frame(sec)
+    # 默认隐藏；选择「设置新密码」时再显示
+
+    set_pw_row = ttk.Frame(set_pw_frame)
+    set_pw_row.pack(fill=tk.X)
+    ttk.Label(set_pw_row, text="新密码:").pack(side=tk.LEFT)
+    new_pw_entry = ttk.Entry(set_pw_row, textvariable=new_password_var, show="*", width=14)
+    new_pw_entry.pack(side=tk.LEFT, padx=(4, 8))
+    ttk.Label(set_pw_row, text="确认:").pack(side=tk.LEFT)
+    new_pw2_entry = ttk.Entry(
+        set_pw_row, textvariable=new_password2_var, show="*", width=14
+    )
+    new_pw2_entry.pack(side=tk.LEFT, padx=(4, 8))
+
+    def toggle_new_pw_visibility() -> None:
+        show = "" if show_new_pw_var.get() else "*"
+        new_pw_entry.configure(show=show)
+        new_pw2_entry.configure(show=show)
+
+    ttk.Checkbutton(
+        set_pw_row,
+        text="显示",
+        variable=show_new_pw_var,
+        command=toggle_new_pw_visibility,
+    ).pack(side=tk.LEFT, padx=(0, 10))
+    ttk.Checkbutton(set_pw_row, text="允许打印", variable=allow_print_var).pack(
+        side=tk.LEFT, padx=(0, 8)
+    )
+    ttk.Checkbutton(set_pw_row, text="允许复制", variable=allow_copy_var).pack(
+        side=tk.LEFT
+    )
+
+    def on_security_selected(_event=None) -> None:
+        idx = security_combo.current()
+        if not (0 <= idx < len(security_keys)):
+            return
+        key = security_keys[idx]
+        security_var.set(key)
+        if key == SECURITY_REMOVE:
+            security_hint.set("压缩后输出无密码、无打印/复制限制的文件（适合分享）")
+            set_pw_frame.pack_forget()
+        elif key == SECURITY_KEEP:
+            security_hint.set("尽量保留原打开密码与权限限制（涉密文件推荐）")
+            set_pw_frame.pack_forget()
+        else:
+            security_hint.set("为输出文件设置新的打开密码（AES-256）")
+            set_pw_frame.pack(fill=tk.X, pady=(6, 0))
+
+    security_combo.bind("<<ComboboxSelected>>", on_security_selected)
+
+    def on_mode_changed(*_args) -> None:
+        is_security = mode_var.get() == "security"
+        state = tk.DISABLED if is_security else tk.NORMAL
+        for w in (quality_spin, dpi_spin, gray_chk, preset_combo):
+            try:
+                w.configure(state=state if w is not preset_combo else ("disabled" if is_security else "readonly"))
+            except Exception:
+                pass
+        if is_security:
+            start_btn.configure(text=f"开始处理 ({len(files)})" if files else "开始处理")
+            tip_label.configure(text="仅处理密码模式：不压缩画质，默认后缀 _unlocked/_encrypted")
+        else:
+            tip_label.configure(text="未设输出目录时，默认保存到源文件所在目录")
+            if files:
+                start_btn.configure(text=f"开始压缩 ({len(files)})")
+            else:
+                start_btn.configure(text="开始压缩")
+
+    mode_var.trace_add("write", on_mode_changed)
 
     row4 = ttk.Frame(opt)
     row4.pack(fill=tk.X, pady=(6, 0))
@@ -1235,6 +1682,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     def refresh_list() -> None:
         listbox.delete(0, tk.END)
         total_bytes = 0
+        locked = 0
+        restricted = 0
         for f in files:
             if f.exists():
                 sz = f.stat().st_size
@@ -1242,28 +1691,46 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                 size_str = human_size(sz)
             else:
                 size_str = "?"
-            listbox.insert(tk.END, f"{f.name}  ({size_str})  —  {f.parent}")
+            info = file_security.get(f) or PdfSecurityInfo()
+            badge = f"[{info.label}] " if info.label else ""
+            if info.needs_password:
+                locked += 1
+            elif info.has_restrictions:
+                restricted += 1
+            listbox.insert(tk.END, f"{badge}{f.name}  ({size_str})  —  {f.parent}")
 
         if files:
             empty_hint.place_forget()
-            count_var.set(f"共 {len(files)} 个文件（{human_size(total_bytes)}）")
-            start_btn.configure(text=f"开始压缩 ({len(files)})")
+            extra = ""
+            bits = []
+            if locked:
+                bits.append(f"{locked} 个需密码")
+            if restricted:
+                bits.append(f"{restricted} 个有权限限制")
+            if bits:
+                extra = "，" + "，".join(bits)
+            count_var.set(f"共 {len(files)} 个文件（{human_size(total_bytes)}{extra}）")
+            action = "处理" if mode_var.get() == "security" else "压缩"
+            start_btn.configure(text=f"开始{action} ({len(files)})")
             if not busy.get():
                 open_out_btn.configure(state=tk.NORMAL)
         else:
             empty_hint.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
             count_var.set("共 0 个文件")
-            start_btn.configure(text="开始压缩")
+            start_btn.configure(
+                text="开始处理" if mode_var.get() == "security" else "开始压缩"
+            )
             if last_output_dir is None:
                 open_out_btn.configure(state=tk.DISABLED)
 
     def add_paths(raw_paths: Iterable[str | Path], source: str = "添加") -> None:
         if busy.get():
-            status_var.set("正在压缩中，请稍后再添加文件。")
+            status_var.set("正在处理中，请稍后再添加文件。")
             return
         added = 0
         duplicates = 0
         existing = {f.resolve() for f in files}
+        new_pdfs: list[Path] = []
 
         for raw in raw_paths:
             p = Path(raw).expanduser()
@@ -1278,6 +1745,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                     else:
                         files.append(pdf)
                         existing.add(pdf.resolve())
+                        new_pdfs.append(pdf)
                         added += 1
             elif p.is_file() and p.suffix.lower() == ".pdf" and not p.name.startswith("._"):
                 if p in existing:
@@ -1285,8 +1753,12 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                 else:
                     files.append(p)
                     existing.add(p)
+                    new_pdfs.append(p)
                     added += 1
             # 非 PDF 文件直接静默忽略，不做提示
+
+        for pdf in new_pdfs:
+            file_security[pdf] = inspect_pdf_security(pdf)
 
         refresh_list()
         parts: list[str] = []
@@ -1294,6 +1766,11 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             parts.append(f"已{source} {added} 个 PDF 文件")
         if duplicates:
             parts.append(f"跳过 {duplicates} 个重复文件")
+        need_pw = sum(
+            1 for p in new_pdfs if (file_security.get(p) or PdfSecurityInfo()).needs_password
+        )
+        if need_pw:
+            parts.append(f"其中 {need_pw} 个需要打开密码")
         if parts:
             msg = "，".join(parts) + "。"
             status_var.set(msg)
@@ -1315,11 +1792,13 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     def remove_selected() -> None:
         selected = list(listbox.curselection())
         for i in reversed(selected):
-            del files[i]
+            removed = files.pop(i)
+            file_security.pop(removed, None)
         refresh_list()
 
     def clear_files() -> None:
         files.clear()
+        file_security.clear()
         refresh_list()
 
     def on_drag_enter() -> None:
@@ -1366,13 +1845,98 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         if not flag and (last_output_dir or files):
             open_out_btn.configure(state=tk.NORMAL)
 
+    def ask_open_password(pdf: Path, wrong: bool = False) -> tuple[Optional[str], bool]:
+        """
+        弹窗询问打开密码。
+        返回 (password 或 None, remember_for_rest)。
+        None 表示跳过该文件；空字符串且用户点取消则跳过。
+        """
+        dlg = tk.Toplevel(root)
+        dlg.title("需要打开密码")
+        dlg.transient(root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        tip = (
+            f"密码不正确，请重新输入：\n{pdf.name}"
+            if wrong
+            else f"该 PDF 已加密，请输入打开密码：\n{pdf.name}"
+        )
+        ttk.Label(dlg, text=tip, justify=tk.LEFT).pack(
+            padx=16, pady=(14, 8), anchor=tk.W
+        )
+
+        pw_var = tk.StringVar(value="")
+        remember_var = tk.BooleanVar(value=True)
+        result: dict[str, object] = {"password": None, "remember": True, "action": "skip"}
+
+        entry = ttk.Entry(dlg, textvariable=pw_var, show="*", width=28)
+        entry.pack(padx=16, fill=tk.X)
+        entry.focus_set()
+
+        ttk.Checkbutton(
+            dlg, text="记住此密码并尝试用于后续加密文件", variable=remember_var
+        ).pack(padx=16, pady=(8, 4), anchor=tk.W)
+
+        btn_row = ttk.Frame(dlg)
+        btn_row.pack(fill=tk.X, padx=16, pady=(8, 14))
+
+        def finish(action: str) -> None:
+            result["action"] = action
+            result["password"] = pw_var.get()  # 不 strip，保留原样
+            result["remember"] = bool(remember_var.get())
+            dlg.destroy()
+
+        ttk.Button(btn_row, text="跳过此文件", command=lambda: finish("skip")).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(btn_row, text="取消任务", command=lambda: finish("cancel")).pack(
+            side=tk.LEFT, padx=(8, 0)
+        )
+        ttk.Button(btn_row, text="继续", command=lambda: finish("ok")).pack(side=tk.RIGHT)
+
+        dlg.bind("<Return>", lambda _e: finish("ok"))
+        dlg.bind("<Escape>", lambda _e: finish("skip"))
+
+        # 居中到主窗口
+        dlg.update_idletasks()
+        try:
+            x = root.winfo_rootx() + (root.winfo_width() - dlg.winfo_width()) // 2
+            y = root.winfo_rooty() + (root.winfo_height() - dlg.winfo_height()) // 3
+            dlg.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
+        root.wait_window(dlg)
+
+        action = str(result.get("action") or "skip")
+        if action == "cancel":
+            return None, False  # 特殊：调用方用 sentinel
+        if action != "ok":
+            return "", False  # 空串表示跳过
+        pw = str(result.get("password") or "")
+        if not pw:
+            return "", False
+        return pw, bool(result.get("remember"))
+
     def start_compress() -> None:
         nonlocal last_output_dir
         if busy.get():
             return
         if not files:
-            messagebox.showinfo(APP_NAME, "请先拖入或添加待压缩的 PDF 文件。")
+            messagebox.showinfo(APP_NAME, "请先拖入或添加待处理的 PDF 文件。")
             return
+
+        mode = mode_var.get()
+        security = security_var.get() or SECURITY_REMOVE
+        new_pw = new_password_var.get()  # 不 strip
+        if security == SECURITY_SET:
+            if not new_pw:
+                messagebox.showerror(APP_NAME, "请填写输出文件的新密码。")
+                return
+            if new_pw != new_password2_var.get():
+                messagebox.showerror(APP_NAME, "两次输入的新密码不一致。")
+                return
 
         try:
             q_val = max(1, min(95, int(quality_var.get())))
@@ -1381,25 +1945,36 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             messagebox.showerror(APP_NAME, "质量或 DPI 请输入有效整数。")
             return
 
-        options = CompressOptions(
+        base_options = CompressOptions(
             quality=q_val,
             dpi=dpi_val,
-            mode=mode_var.get(),
-            grayscale=bool(gray_var.get()),
+            mode=mode,
+            grayscale=bool(gray_var.get()) if mode != "security" else False,
             remove_metadata=bool(meta_var.get()),
-            password=password_var.get().strip(),
+            password=open_password_var.get(),  # 不 strip
+            security=security,
+            new_password=new_pw,
+            allow_print=bool(allow_print_var.get()),
+            allow_copy=bool(allow_copy_var.get()),
         )
         out_dir = get_selected_out_dir()  # 未填则为 None -> 默认源文件所在目录
         work_list = list(files)
+        suffix = _default_suffix(base_options)
 
         set_busy(True)
         prog.configure(value=0)
+        log_line(
+            f"安全策略：{SECURITY_LABELS.get(security, security)}；模式：{mode}"
+        )
         if out_dir is None:
             log_line("输出目录：默认（各源文件所在目录）")
         else:
             log_line(f"输出目录：{out_dir}")
 
         worker_queue: queue.SimpleQueue[tuple[str, object]] = queue.SimpleQueue()
+        password_response: queue.SimpleQueue[tuple[Optional[str], bool, str]] = (
+            queue.SimpleQueue()
+        )
 
         def poll_worker_queue() -> None:
             done = False
@@ -1412,6 +1987,21 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                         status_var.set(text)
                     elif kind == "log":
                         log_line(str(payload))
+                    elif kind == "need_password":
+                        pdf_path, wrong = payload  # type: ignore[misc]
+                        pw, remember = ask_open_password(
+                            Path(pdf_path), wrong=bool(wrong)
+                        )
+                        if pw is None:
+                            # 取消任务
+                            password_response.put((None, False, "cancel"))
+                        elif pw == "":
+                            password_response.put(("", False, "skip"))
+                        else:
+                            if remember and pw not in remembered_passwords:
+                                remembered_passwords.append(pw)
+                            open_password_var.set(pw)
+                            password_response.put((pw, remember, "ok"))
                     elif kind == "done":
                         summary = str(payload)
                         status_var.set(summary)
@@ -1434,6 +2024,48 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                 except Exception:
                     pass
 
+        def resolve_password(pdf: Path, current: str) -> tuple[Optional[str], str]:
+            """
+            尝试当前密码与会话记住的密码；仍失败则请求 UI 弹窗。
+            返回 (password 或 None, action) action: ok|skip|cancel
+            """
+            candidates: list[str] = []
+            if current:
+                candidates.append(current)
+            for pw in remembered_passwords:
+                if pw and pw not in candidates:
+                    candidates.append(pw)
+
+            for pw in candidates:
+                try:
+                    doc = _open_doc(pdf, pw)
+                    doc.close()
+                    return pw, "ok"
+                except PasswordRequiredError:
+                    continue
+                except Exception:
+                    break
+
+            # 需要弹窗；循环直到成功、跳过或取消
+            wrong = bool(candidates)
+            while True:
+                worker_queue.put(("need_password", (str(pdf), wrong)))
+                pw, _remember, action = password_response.get()
+                if action == "cancel":
+                    return None, "cancel"
+                if action == "skip" or not pw:
+                    return None, "skip"
+                try:
+                    doc = _open_doc(pdf, pw)
+                    doc.close()
+                    return pw, "ok"
+                except PasswordRequiredError:
+                    wrong = True
+                    continue
+                except Exception as e:
+                    worker_queue.put(("log", f"  打开失败 — {e}"))
+                    return None, "skip"
+
         def worker() -> None:
             nonlocal last_output_dir
             total = len(work_list)
@@ -1442,20 +2074,53 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             total_out = 0
             used_outputs: set[Path] = set()
             first_out_dir: Optional[Path] = None
+            cancelled = False
 
             try:
                 for i, pdf in enumerate(work_list):
-                    out = default_output_for(pdf, out_dir, used_outputs=used_outputs)
+                    out = default_output_for(
+                        pdf, out_dir, suffix=suffix, used_outputs=used_outputs
+                    )
                     if first_out_dir is None:
                         first_out_dir = out.parent
 
                     def progress(ratio: float, msg: str, index=i, path=pdf) -> None:
                         overall = (index + ratio) / total * 100
                         worker_queue.put(
-                            ("progress", (overall, f"[{index + 1}/{total}] {path.name}: {msg}"))
+                            (
+                                "progress",
+                                (overall, f"[{index + 1}/{total}] {path.name}: {msg}"),
+                            )
                         )
 
                     worker_queue.put(("log", f"开始: {pdf.name}"))
+
+                    info = file_security.get(pdf) or inspect_pdf_security(pdf)
+                    file_pw = base_options.password
+                    if info.needs_password:
+                        pw, action = resolve_password(pdf, file_pw)
+                        if action == "cancel":
+                            cancelled = True
+                            worker_queue.put(("log", "  已取消后续任务"))
+                            break
+                        if action == "skip" or pw is None:
+                            worker_queue.put(("log", "  已跳过（未提供密码）"))
+                            continue
+                        file_pw = pw
+
+                    options = CompressOptions(
+                        quality=base_options.quality,
+                        dpi=base_options.dpi,
+                        mode=base_options.mode,
+                        grayscale=base_options.grayscale,
+                        remove_metadata=base_options.remove_metadata,
+                        password=file_pw or "",
+                        security=base_options.security,
+                        new_password=base_options.new_password,
+                        allow_print=base_options.allow_print,
+                        allow_copy=base_options.allow_copy,
+                    )
+
                     try:
                         result = compress_pdf(pdf, out, options, progress=progress)
                         total_in += result.original_size
@@ -1470,13 +2135,43 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                                 f"(减小 {result.ratio * 100:.1f}%)\n"
                                 f"  输出: {result.output_path}"
                             )
+                        if result.security_note:
+                            tip += f"\n  安全: {result.security_note}"
                         worker_queue.put(("log", tip))
+                    except PasswordRequiredError as e:
+                        # 预先检测可能漏检，再请求一次密码后重试
+                        pw, action = resolve_password(pdf, file_pw)
+                        if action == "cancel":
+                            cancelled = True
+                            worker_queue.put(("log", "  已取消后续任务"))
+                            break
+                        if action == "skip" or pw is None:
+                            worker_queue.put(("log", f"  失败 — {e}"))
+                            continue
+                        options.password = pw
+                        try:
+                            result = compress_pdf(pdf, out, options, progress=progress)
+                            total_in += result.original_size
+                            total_out += result.compressed_size
+                            ok += 1
+                            tip = (
+                                f"  完成 — {human_size(result.original_size)} → "
+                                f"{human_size(result.compressed_size)} "
+                                f"(减小 {result.ratio * 100:.1f}%)\n"
+                                f"  输出: {result.output_path}"
+                            )
+                            if result.security_note:
+                                tip += f"\n  安全: {result.security_note}"
+                            worker_queue.put(("log", tip))
+                        except Exception as e2:
+                            worker_queue.put(("log", f"  失败 — {e2}"))
                     except Exception as e:
                         worker_queue.put(("log", f"  失败 — {e}"))
 
                 last_output_dir = out_dir or first_out_dir
+                prefix = "已取消。" if cancelled else "全部完成。"
                 summary = (
-                    f"全部完成: {ok}/{total} 成功。"
+                    f"{prefix}{ok}/{total} 成功。"
                     f"总体积 {human_size(total_in)} → {human_size(total_out)}"
                     + (
                         f"（减小 {(1 - total_out / total_in) * 100:.1f}%）"
