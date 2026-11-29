@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.1)"
+        description: "Release tag (e.g. v1.3.1)"
         required: false
-        default: "v1.1.1"
+        default: "v1.3.1"
 
 permissions:
   contents: write
@@ -57,6 +57,7 @@ jobs:
             --windowed `
             --name "PDF-Shrink-Windows-x64" `
             --icon "assets/icon.ico" `
+            --add-data "assets/icon_app.png;assets" `
             --version-file "assets/win_version_info.txt" `
             --collect-all tkinterdnd2 `
             --exclude-module pytest `
@@ -154,6 +155,7 @@ jobs:
             --windowed \
             --name "PDF Shrink" \
             --icon "assets/icon.icns" \
+            --add-data "assets/icon_app.png:assets" \
             --target-arch "${{ matrix.arch }}" \
             --osx-bundle-identifier "cn.yinggui.pdfshrink" \
             --exclude-module pytest \
@@ -197,6 +199,29 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string com.adobe.pdf" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:1 string public.folder" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0 string pdf" "$PLIST" 2>/dev/null || true
+          # 支持「打开方式」处理图片与 Word（拖到图标或右键打开）
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1 dict" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:CFBundleTypeName string Images" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:CFBundleTypeRole string Viewer" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:LSItemContentTypes array" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:LSItemContentTypes:0 string public.image" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:LSItemContentTypes:1 string public.jpeg" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:LSItemContentTypes:2 string public.png" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:CFBundleTypeExtensions array" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:CFBundleTypeExtensions:0 string jpg" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:CFBundleTypeExtensions:1 string jpeg" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:CFBundleTypeExtensions:2 string png" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2 dict" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:CFBundleTypeName string Word Document" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:CFBundleTypeRole string Viewer" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:LSItemContentTypes array" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:LSItemContentTypes:0 string org.openxmlformats.wordprocessingml.document" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:LSItemContentTypes:1 string com.microsoft.word.doc" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions array" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions:0 string docx" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions:1 string doc" "$PLIST" 2>/dev/null || true
 
           chmod +x "$APP/Contents/MacOS/PDF Shrink"
 
@@ -465,7 +490,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="${{ github.event.inputs.tag || 'v1.1.1' }}"
+            TAG="${{ github.event.inputs.tag || 'v1.3.1' }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -477,9 +502,17 @@ jobs:
           body: |
             ## PDF Shrink ${{ steps.tag.outputs.tag }} — 广西瀛桂律师事务所专用版
 
-            轻量、高清晰度 PDF 压缩工具，开箱即用，支持直接拖入 PDF 文件或文件夹（自动忽略其他格式），未指定输出目录时默认输出到源文件所在目录。
+            轻量、高清晰度 PDF 全能桌面工具，开箱即用，支持拖入 PDF、图片、Word 文档或文件夹，未指定输出目录时默认输出到源文件所在目录。
 
             > **版权声明**：Copyright © 2026 唐学智 版权所有（保留所有权利）。
+
+            ### 本版本主要亮点
+
+            - **全新应用图标**：重新设计深蓝折角 PDF 向内压缩图标，适配 macOS 连续圆角（全套 Retina 规格）与 Windows Fluent 多分辨率图标
+            - **手动精细拆分**：支持「按页码范围各成一份（可自定义文件名）」「在指定页之后切开」「抽取若干页到单文件」，并支持实时预览与「剩余页」另存
+            - **整理与页码**：去空白页、整本旋转、自定义页眉/页脚与多种中文页码样式（支持嵌入中文字体与暗色扫描件白底托衬，且支持「只处理页面不压缩」）
+            - **压缩与安全升级**：指定目标体积自动降档（≤ N MB）、页码范围处理、覆盖原文件并可选 `.bak` 备份、压缩前后预览对比；明确区分「打开密码」与「输出密码策略（移除/保留/设置）」
+            - **合并与格式转换**：多 PDF 按序合并、图片合成 PDF、Word/ODT/RTF 转 PDF（需本机安装 LibreOffice 或 Word），并支持系统右键「打开方式」
 
             ### 下载对应版本
 

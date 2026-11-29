@@ -1,6 +1,6 @@
 # PDF Shrink
 
-轻量 PDF 压缩工具：兼顾文件体积与清晰度，支持图形界面和命令行。
+轻量 PDF 工具：压缩、合并拆分、去空白页、旋转、页码、图片/Word 转 PDF，以及密码移除/保留/设置。支持图形界面和命令行。
 
 ## 打包成品下载（推荐）
 
@@ -16,6 +16,11 @@
 2. **如需存入百度网盘同步空间或通过微信转发给同事**：请直接保存/分享 `.dmg` 单文件，**切勿把解压/安装出来的 `.app` 文件夹直接放进网盘同步或经过 Windows 传输**，否则会丢失 macOS 应用内部的符号链接和可执行权限导致应用损坏无法打开。
 3. **正式版已通过 Apple Developer ID 签名与公证**，下载后可直接打开。如自行编译未公证版本并在 macOS 15 / 26 遇到安全提示，可在「系统设置 → 隐私与安全性」底部点击「仍要打开」，或在终端执行：`xattr -dr com.apple.quarantine "/Applications/PDF Shrink.app"`。
 
+### 右键「打开方式」
+
+- **macOS**：安装正式版后，可在 Finder 中对 PDF / 图片 / Word 右键 →「打开方式」→ 选择 `PDF Shrink`；也可把文件拖到程序坞图标上。
+- **Windows**：对 PDF 右键 →「打开方式」→「选择其他应用」→ 浏览选中 `PDF-Shrink-Windows-x64.exe`，勾选「始终使用此应用打开」。也可把文件拖到 exe 图标上。
+
 ## 源码运行（开发调试）
 
 ```bash
@@ -23,7 +28,7 @@ cd pdf_shrink
 pip install -r requirements.txt
 ```
 
-依赖很少：仅 `pymupdf` 与 `Pillow`（本机已装可直接用）。
+依赖很少：仅 `pymupdf` 与 `Pillow`（本机已装可直接用）。Word 转 PDF 另需本机安装 **LibreOffice**（推荐）或 **Microsoft Word**。
 
 ## 使用
 
@@ -37,46 +42,68 @@ python3 pdf_shrink.py --gui
 
 也可双击 `启动.command`（macOS）。
 
+界面分四个页签：
+
+| 页签 | 功能 |
+|------|------|
+| 压缩与安全 | 预设、模式、页码范围、目标体积、覆盖原文件、密码策略 |
+| 合并 / 拆分 | 按列表顺序合并；按每 N 页拆分；手动指定页码拆分 / 抽页 |
+| 整理与页码 | 去空白页、旋转、页眉页脚/页码（支持只处理页面不压缩） |
+| 图片 / Word 转 PDF | 图片合成 PDF；Word/ODT/RTF 转 PDF |
+
+底部提供「预览对比」（试压第 1 页，不保存）与「开始压缩」。
+
 ### 命令行
 
 ```bash
 # 单文件（默认「平衡」预设）
 python3 pdf_shrink.py 报告.pdf
 
-# 指定输出
-python3 pdf_shrink.py 报告.pdf -o 报告_小.pdf
+# 压到 ≤ 10MB（自动降档尝试）
+python3 pdf_shrink.py 大卷宗.pdf --target-mb 10
 
-# 选择预设
-python3 pdf_shrink.py 扫描件.pdf -p high -m rebuild
+# 覆盖原文件并备份 .bak
+python3 pdf_shrink.py a.pdf --overwrite
 
-# 批量压缩目录
-python3 pdf_shrink.py ./pdfs -o ./out -r
+# 只处理第 2–5 页
+python3 pdf_shrink.py a.pdf --from-page 2 --to-page 5
 
-# 自定义质量与 DPI
-python3 pdf_shrink.py a.pdf -q 65 --dpi 140
+# 去空白页 + 旋转 90° + 加页码
+python3 pdf_shrink.py 扫描.pdf --remove-blank --rotate 90 --page-numbers
 
-# 灰度进一步缩小
-python3 pdf_shrink.py a.pdf -g
+# 合并 / 拆分
+python3 pdf_shrink.py a.pdf b.pdf --merge 合并.pdf
+python3 pdf_shrink.py 卷宗.pdf --split-every 10 -o ./parts
+python3 pdf_shrink.py 卷宗.pdf --split-ranges "1-8 封面;9-20 证据;21-"
+python3 pdf_shrink.py 卷宗.pdf --split-after 8,15
+python3 pdf_shrink.py 卷宗.pdf --split-extract "1-3,7,10-12"
+
+# 图片 / Word 转 PDF
+python3 pdf_shrink.py *.jpg --images-to-pdf 相册.pdf
+python3 pdf_shrink.py 合同.docx --office-to-pdf
 ```
 
 ## 功能一览
 
 | 功能 | 说明 |
 |------|------|
-| 拖放添加 | 图形界面直接拖入单个/多个 PDF 文件或文件夹（自动递归扫描） |
-| 默认源目录输出 | 未指定输出目录时，默认保存到各源文件所在目录 |
+| 拖放添加 | PDF / 图片 / Word / 文件夹 |
+| 目标体积 | 指定 ≤ N MB，自动尝试更强压缩 |
+| 合并 / 拆分 | 多文件合并；按每 N 页拆分；按页码范围 / 切开位置 / 抽页手动拆分 |
+| 页码范围 | 界面与 `--from-page` / `--to-page` |
+| 覆盖原文件 | 可选 `.bak` 备份 |
+| 预览对比 | 原图 vs 试压第 1 页 |
+| 图片转 PDF | 多图按序合成 |
+| Word 转 PDF | 需 LibreOffice 或 Microsoft Word |
+| 旋转 | 0 / 90 / 180 / 270 |
+| 页眉页脚 | 支持 `{page}` `{total}` `{name}` |
+| 去空白页 | 粗略识别无文字近白页 |
 | 五档预设 | 极致 / 高压缩 / 平衡 / 高质量 / 印刷级 |
-| 智能压缩 | 压缩内嵌图片，尽量保留可选中文字与书签 |
-| 整页重绘 | 适合扫描件、图片型 PDF |
-| 仅处理密码 | 不压缩画质，只去密 / 保留 / 设置密码 |
-| 批量处理 | 多文件 / 文件夹（可递归） |
-| 灰度模式 | 进一步减小体积 |
-| 清除元数据 | 去掉标题、作者等信息 |
-| 页码范围 | `--from-page` / `--to-page` |
-| 打开加密 PDF | `--password`（解锁原文件，不是给输出设密） |
-| 输出安全策略 | `--security remove\|keep\|set`；设密用 `--set-password` |
-| 体积对比 | 显示压缩前后大小与节省比例 |
-| 安全回退 | 智能模式下若压缩后更大且无需改密码，保留原内容 |
+| 智能压缩 | 压缩内嵌图片，尽量保留文字与书签 |
+| 整页重绘 | 适合扫描件 |
+| 仅处理密码 | 不压缩画质，只改安全属性/页面工具 |
+| 密码策略 | 打开密码 ≠ 输出密码；remove / keep / set |
+| 记住选项 | 下次启动恢复（密码不落盘） |
 
 ## 密码与安全
 
@@ -84,22 +111,11 @@ python3 pdf_shrink.py a.pdf -g
 
 | 需求 | 做法 |
 |------|------|
-| 原 PDF 打开时要密码 | 在界面填写「打开密码」，或命令行 `--password`；批量时密码不对会弹窗询问 |
-| 压缩后去掉密码 / 解除打印复制限制 | 输出安全选「移除密码与权限限制」（默认），或 `--security remove` |
-| 压缩后仍保持加密（涉密文件） | 输出安全选「保留原文件密码」，或 `--security keep` |
-| 给输出重新设一个打开密码 | 输出安全选「设置新密码」，或 `--security set --set-password '新密码'` |
-| 只想去密/加密，不想压画质 | 模式选「仅处理密码」，或 `-m security` |
-
-```bash
-# 去掉打开密码（不压缩画质）
-python3 pdf_shrink.py 加密件.pdf -m security --password '原密码' --security remove
-
-# 压缩并保留原密码
-python3 pdf_shrink.py 加密件.pdf --password '原密码' --security keep
-
-# 压缩后改设新密码，并禁止复制
-python3 pdf_shrink.py 报告.pdf --security set --set-password '新密码' --deny-copy
-```
+| 原 PDF 打开时要密码 | 填写「打开密码」，或 `--password` |
+| 压缩后去掉密码 / 解除限制 | 输出安全选「移除…」（默认）或 `--security remove` |
+| 压缩后仍保持加密 | 「保留原文件密码」或 `--security keep` |
+| 给输出设新打开密码 | 「设置新密码」或 `--security set --set-password '…'` |
+| 只改密码、不压画质 | 模式选「仅处理密码」或 `-m security` |
 
 ## 预设说明
 
@@ -115,7 +131,7 @@ python3 pdf_shrink.py 报告.pdf --security set --set-password '新密码' --den
 
 - **文字版 / 办公文档** → `smart`（智能压缩）
 - **扫描件 / 拍照 PDF** → `rebuild`（整页重绘）
-- **只处理密码 / 权限** → `security`（不压缩画质）
+- **只处理密码 / 页面工具** → `security`（不压缩画质）
 
 ## 版权声明
 

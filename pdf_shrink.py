@@ -13,14 +13,17 @@ import argparse
 import ctypes
 import ctypes.util
 import io
+import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -38,10 +41,14 @@ except ImportError:
 
 
 APP_NAME = "PDF Shrink"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.1"
 APP_EDITION = "广西瀛桂律师事务所专用版"
 APP_AUTHOR = "唐学智"
 APP_COPYRIGHT = "Copyright © 2026 唐学智 版权所有"
+PREFS_PATH = Path.home() / ".pdf_shrink_prefs.json"
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
+OFFICE_EXTENSIONS = {".doc", ".docx", ".odt", ".rtf"}
 
 # 预设：名称 -> (jpeg质量, 目标DPI, 说明)
 PRESETS = {
@@ -96,6 +103,14 @@ class CompressOptions:
     new_password: str = ""  # security=set 时的输出打开密码
     allow_print: bool = True  # security=set 时是否允许打印
     allow_copy: bool = True  # security=set 时是否允许复制
+    target_size_mb: Optional[float] = None  # 目标体积（MB），自动尝试更强压缩
+    overwrite: bool = False  # 用结果覆盖原文件
+    backup: bool = True  # 覆盖前备份为 .bak
+    remove_blank_pages: bool = False
+    rotate: int = 0  # 0/90/180/270，对选定页追加旋转
+    header_text: str = ""  # 支持 {page} {total} {name}
+    footer_text: str = ""
+    add_page_numbers: bool = False  # 等价于 footer_text="{page}/{total}"
 
 
 @dataclass
@@ -439,13 +454,225 @@ def _strip_metadata(doc: pymupdf.Document) -> None:
         pass
 
 
+def _is_blank_page(page: pymupdf.Page, white_ratio: float = 0.995) -> bool:
+    """粗略判断空白页：无文字且低分辨率灰度图近白像素占比过高则视为空白。"""
+    try:
+        text = (page.get_text("text") or "").strip()
+        if text:
+            return False
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(0.25, 0.25), colorspace=pymupdf.csGRAY)
+        samples = pix.samples
+        if not samples:
+            return True
+        near_white = sum(1 for b in samples if b >= 250)
+        return (near_white / len(samples)) >= white_ratio
+    except Exception:
+        return False
+
+
+def _format_label(template: str, page_no: int, total: int, doc_name: str) -> str:
+    return (
+        (template or "")
+        .replace("{page}", str(page_no))
+        .replace("{total}", str(total))
+        .replace("{name}", doc_name)
+    )
+
+
+# 可嵌入的系统中文字体（按体积/兼容性优先）。
+# 注意：MuPDF 内置 china-ss 不会把字形嵌入文件，macOS 预览等阅读器常显示为空白。
+_CJK_FONT_CANDIDATES = [
+    # macOS
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+    "/System/Library/Fonts/STHeiti Light.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    # Windows
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/msyh.ttf",
+    "C:/Windows/Fonts/simhei.ttf",
+    "C:/Windows/Fonts/simsun.ttc",
+    "C:/Windows/Fonts/simsun.ttf",
+    # Linux
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+]
+
+
+def _find_cjk_fontfile() -> Optional[str]:
+    for path in _CJK_FONT_CANDIDATES:
+        if Path(path).is_file():
+            return path
+    return None
+
+
+def _insert_label_textbox(
+    page: pymupdf.Page,
+    box: pymupdf.Rect,
+    text: str,
+    *,
+    fontfile: Optional[str],
+    fontname: str,
+) -> bool:
+    """在指定区域居中写入页眉/页脚；优先嵌入真实中文字体。"""
+    if not text:
+        return False
+    color = (0.15, 0.15, 0.15)
+
+    def _try(fontsize: float, **kwargs) -> bool:
+        try:
+            rc = page.insert_textbox(
+                box,
+                text,
+                fontsize=fontsize,
+                color=color,
+                align=pymupdf.TEXT_ALIGN_CENTER,
+                overlay=True,
+                **kwargs,
+            )
+            return rc >= 0
+        except Exception:
+            return False
+
+    # 1) 嵌入系统字体（可被预览.app / Adobe / 浏览器正常显示）
+    if fontfile:
+        for fontsize in (11, 10, 9, 8):
+            if _try(fontsize, fontfile=fontfile, fontname=fontname):
+                return True
+
+    # 2) 回退内置 CJK（不嵌入字形，部分阅读器可能空白，仅作兜底）
+    for fontsize in (11, 10, 9, 8):
+        if _try(fontsize, fontname="china-ss"):
+            return True
+        if _try(fontsize, fontname="china-s"):
+            return True
+
+    # 3) 最后兜底
+    return _try(9)
+
+
+def _draw_label_band(page: pymupdf.Page, band_rect: pymupdf.Rect) -> None:
+    """先铺白底再写字，避免扫描件深色背景把页眉页脚「吃掉」。"""
+    try:
+        page.draw_rect(
+            band_rect,
+            color=(0.75, 0.75, 0.75),
+            fill=(1, 1, 1),
+            width=0.4,
+            overlay=True,
+        )
+    except Exception:
+        pass
+
+
+def _apply_header_footer(
+    doc: pymupdf.Document,
+    header: str = "",
+    footer: str = "",
+    doc_name: str = "",
+) -> int:
+    """写入页眉页脚，返回成功写入的次数。写入后调用方应 subset_fonts。"""
+    total = doc.page_count
+    fontfile = _find_cjk_fontfile()
+    fontname = "pdfshrink-cjk"
+    wrote = 0
+    for i in range(total):
+        page = doc[i]
+        # 使用可见区域（已考虑 CropBox）
+        rect = page.rect
+        band = min(40, max(28, rect.height * 0.05))
+        text_margin_x = min(40, max(16, rect.width * 0.04))
+
+        if header:
+            text = _format_label(header, i + 1, total, doc_name)
+            band_rect = pymupdf.Rect(0, 0, rect.width, band)
+            text_box = pymupdf.Rect(
+                text_margin_x,
+                4,
+                rect.width - text_margin_x,
+                band - 3,
+            )
+            _draw_label_band(page, band_rect)
+            if _insert_label_textbox(
+                page, text_box, text, fontfile=fontfile, fontname=fontname
+            ):
+                wrote += 1
+
+        if footer:
+            text = _format_label(footer, i + 1, total, doc_name)
+            band_rect = pymupdf.Rect(0, rect.height - band, rect.width, rect.height)
+            text_box = pymupdf.Rect(
+                text_margin_x,
+                rect.height - band + 3,
+                rect.width - text_margin_x,
+                rect.height - 4,
+            )
+            _draw_label_band(page, band_rect)
+            if _insert_label_textbox(
+                page, text_box, text, fontfile=fontfile, fontname=fontname
+            ):
+                wrote += 1
+    return wrote
+
+
+def _subset_fonts_safe(doc: pymupdf.Document) -> None:
+    """子集化嵌入字体，避免每个 PDF 被系统字体撑到数 MB。"""
+    try:
+        doc.subset_fonts()
+    except Exception:
+        try:
+            # 旧版 API 兼容
+            doc.subset_fonts(verbose=False)  # type: ignore[call-arg]
+        except Exception:
+            pass
+
+
+def _overwrite_with_backup(
+    original: Path, new_file: Path, backup: bool = True
+) -> Path:
+    """用 new_file 覆盖 original；可选先备份为 .pdf.bak。返回最终路径（原路径）。"""
+    original = original.resolve()
+    new_file = new_file.resolve()
+    if original == new_file:
+        return original
+    if backup:
+        bak = original.with_name(original.name + ".bak")
+        if bak.exists():
+            idx = 2
+            while True:
+                cand = original.with_name(f"{original.name}.bak{idx}")
+                if not cand.exists():
+                    bak = cand
+                    break
+                idx += 1
+        shutil.copy2(original, bak)
+    shutil.move(str(new_file), str(original))
+    return original
+
+
 def _default_suffix(options: CompressOptions) -> str:
+    page_ops = bool(
+        (options.header_text or "").strip()
+        or (options.footer_text or "").strip()
+        or options.add_page_numbers
+        or options.remove_blank_pages
+        or int(options.rotate or 0)
+    )
     if options.mode == "security":
+        if page_ops and options.security != SECURITY_SET:
+            # 整理页码场景用更直观的后缀，避免被误当成「只去密码」的 _unlocked
+            return "_paged"
         if options.security == SECURITY_SET:
             return "_encrypted"
         if options.security == SECURITY_REMOVE:
             return "_unlocked"
         return "_secured"
+    if page_ops:
+        return "_compressed_paged"
     return "_compressed"
 
 
@@ -496,6 +723,15 @@ def compress_pdf(
         )
         page_count_before = src.page_count
         range_changed = _page_range_changed(src, options)
+        rotate_deg = int(options.rotate or 0) % 360
+        if rotate_deg not in (0, 90, 180, 270):
+            raise ValueError("旋转角度仅支持 0 / 90 / 180 / 270")
+
+        footer = options.footer_text or ""
+        if options.add_page_numbers and not footer:
+            footer = "{page}/{total}"
+        header = options.header_text or ""
+        want_labels = bool(header or footer)
 
         # 是否必须写出新文件（即使体积未变小也不能回退复制原文件）
         must_rewrite = (
@@ -504,6 +740,11 @@ def compress_pdf(
             or options.grayscale
             or range_changed
             or options.security == SECURITY_SET
+            or options.remove_blank_pages
+            or rotate_deg != 0
+            or want_labels
+            or bool(options.target_size_mb)
+            or options.overwrite
             or (
                 options.security == SECURITY_REMOVE
                 and (source_had_encryption or source_had_restrictions)
@@ -526,7 +767,7 @@ def compress_pdf(
             out_doc = src
             inplace = True
             if progress:
-                progress(0.85, "准备写入…")
+                progress(0.70, "准备写入…")
         else:
             # smart：就地压缩图像，保留书签/目录，并支持 ENCRYPT_KEEP
             if progress:
@@ -541,11 +782,55 @@ def compress_pdf(
                 _compress_images_on_page(out_doc[i], options)
                 if progress:
                     progress(
-                        0.05 + 0.85 * (i + 1) / max(total, 1),
+                        0.05 + 0.55 * (i + 1) / max(total, 1),
                         f"压缩页面 {i + 1}/{total}",
                     )
 
         assert out_doc is not None
+
+        # 去空白页（在压缩后的文档上执行，避免空白页仍占体积）
+        if options.remove_blank_pages:
+            if progress:
+                progress(0.62, "去除空白页…")
+            kept = [
+                i
+                for i in range(out_doc.page_count)
+                if not _is_blank_page(out_doc[i])
+            ]
+            if not kept:
+                raise ValueError("去除空白页后没有剩余页面")
+            if len(kept) != out_doc.page_count:
+                out_doc.select(kept)
+                # select 后若仍是 src，KEEP 仍可用
+            must_rewrite = True
+
+        if rotate_deg:
+            if progress:
+                progress(0.68, f"旋转页面 {rotate_deg}°…")
+            for i in range(out_doc.page_count):
+                page = out_doc[i]
+                page.set_rotation((page.rotation + rotate_deg) % 360)
+            must_rewrite = True
+
+        label_note = ""
+        if want_labels:
+            if progress:
+                progress(0.75, "添加页眉/页脚…")
+            wrote = _apply_header_footer(
+                out_doc,
+                header=header,
+                footer=footer,
+                doc_name=input_path.stem,
+            )
+            _subset_fonts_safe(out_doc)
+            if wrote <= 0:
+                raise RuntimeError(
+                    "页眉/页脚写入失败：本机未找到可用中文字体。"
+                    "请安装「宋体/黑体/微软雅黑」或 Noto CJK 后重试。"
+                )
+            label_note = f"已添加页眉/页脚（{wrote} 处）"
+            # 标注会改内容；若需 KEEP 仍可就地保存
+            must_rewrite = True
 
         if options.remove_metadata:
             _strip_metadata(out_doc)
@@ -600,18 +885,34 @@ def compress_pdf(
             )
 
         tmp_path.replace(output_path)
+
+        final_path = output_path
+        extra_notes: list[str] = []
+        if security_note:
+            extra_notes.append(security_note)
+        if label_note:
+            extra_notes.append(label_note)
+
+        if options.overwrite:
+            final_path = _overwrite_with_backup(
+                input_path, output_path, backup=options.backup
+            )
+            extra_notes.append(
+                "已覆盖原文件" + ("（已备份 .bak）" if options.backup else "")
+            )
+
         if progress:
             progress(1.0, "完成")
 
         msg = "安全处理完成" if options.mode == "security" else "压缩成功"
         return CompressResult(
             input_path=input_path,
-            output_path=output_path,
+            output_path=final_path,
             pages=pages_written,
             original_size=original_size,
-            compressed_size=output_path.stat().st_size,
+            compressed_size=final_path.stat().st_size,
             message=msg,
-            security_note=security_note,
+            security_note="；".join(extra_notes),
         )
     finally:
         if close_out_separately and out_doc is not None:
@@ -650,6 +951,27 @@ def collect_pdfs(paths: Iterable[str | Path], recursive: bool = False) -> list[P
     return unique
 
 
+def _strip_known_suffixes(stem: str) -> str:
+    """去掉已有的工具后缀，避免出现 *_paged_paged.pdf。"""
+    known = (
+        "_compressed_paged",
+        "_compressed",
+        "_unlocked",
+        "_encrypted",
+        "_secured",
+        "_paged",
+    )
+    changed = True
+    while changed:
+        changed = False
+        for s in known:
+            if stem.endswith(s):
+                stem = stem[: -len(s)]
+                changed = True
+                break
+    return stem or "output"
+
+
 def default_output_for(
     input_path: Path,
     output_dir: Optional[Path],
@@ -664,14 +986,705 @@ def default_output_for(
     else:
         base_dir = input_path.parent
 
-    candidate = base_dir / f"{input_path.stem}{suffix}.pdf"
+    stem = _strip_known_suffixes(input_path.stem)
+    candidate = base_dir / f"{stem}{suffix}.pdf"
     if used_outputs is not None:
         idx = 2
         while candidate.resolve() in used_outputs:
-            candidate = base_dir / f"{input_path.stem}{suffix}_{idx}.pdf"
+            candidate = base_dir / f"{stem}{suffix}_{idx}.pdf"
             idx += 1
         used_outputs.add(candidate.resolve())
     return candidate
+
+
+def load_prefs() -> dict:
+    try:
+        if PREFS_PATH.is_file():
+            data = json.loads(PREFS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                # 密码永不落盘
+                data.pop("password", None)
+                data.pop("new_password", None)
+                data.pop("open_password", None)
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_prefs(data: dict) -> None:
+    try:
+        clean = {
+            k: v
+            for k, v in data.items()
+            if k
+            not in {
+                "password",
+                "new_password",
+                "open_password",
+                "new_password2",
+            }
+        }
+        PREFS_PATH.write_text(
+            json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        pass
+
+
+def render_page_preview(
+    path: str | Path,
+    page_index: int = 0,
+    password: str = "",
+    max_side: int = 280,
+) -> Image.Image:
+    """渲染某一页为预览缩略图。"""
+    path = Path(path)
+    doc = _open_doc(path, password)
+    try:
+        if page_index < 0 or page_index >= doc.page_count:
+            page_index = 0
+        page = doc[page_index]
+        zoom = max_side / max(page.rect.width, page.rect.height)
+        zoom = max(0.15, min(zoom, 2.0))
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    finally:
+        doc.close()
+
+
+def merge_pdfs(
+    input_paths: Iterable[str | Path],
+    output_path: str | Path,
+    password: str = "",
+    passwords: Optional[dict[Path, str]] = None,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> Path:
+    """按顺序合并多个 PDF。"""
+    paths = [Path(p).expanduser().resolve() for p in input_paths]
+    if len(paths) < 1:
+        raise ValueError("请至少选择一个 PDF 进行合并")
+    output_path = Path(output_path).expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    passwords = passwords or {}
+
+    out = pymupdf.open()
+    try:
+        total = len(paths)
+        for i, path in enumerate(paths):
+            if progress:
+                progress(i / max(total, 1), f"合并 {path.name}")
+            pw = passwords.get(path, password)
+            src = _open_doc(path, pw)
+            try:
+                out.insert_pdf(src)
+            finally:
+                src.close()
+        tmp = output_path.with_suffix(output_path.suffix + ".tmp")
+        out.save(tmp.as_posix(), garbage=4, deflate=True, clean=True)
+        tmp.replace(output_path)
+        if progress:
+            progress(1.0, "合并完成")
+        return output_path
+    finally:
+        out.close()
+
+
+_PAGE_TOKEN_RE = re.compile(r"^\d+(?:[-—–～~至到]\d*)?$")
+_UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\n\r\t]+')
+
+
+def _is_page_token(token: str) -> bool:
+    return bool(token) and bool(_PAGE_TOKEN_RE.match(token.strip()))
+
+
+def parse_pages_expr(expr: str, total: int) -> list[int]:
+    """把「1-3, 5, 8-」解析为 1-based 页码列表（保序、去重）。"""
+    if total < 1:
+        raise ValueError("PDF 没有页面")
+    text = (expr or "").strip()
+    if not text:
+        return []
+    text = (
+        text.replace("—", "-")
+        .replace("–", "-")
+        .replace("～", "-")
+        .replace("~", "-")
+        .replace("至", "-")
+        .replace("到", "-")
+    )
+    pages: list[int] = []
+    seen: set[int] = set()
+    for raw in re.split(r"[,，、;；\s]+", text):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if "-" in raw:
+            left, right = raw.split("-", 1)
+            if not left.strip().isdigit():
+                raise ValueError(f"无法识别页码「{raw}」")
+            start = int(left.strip())
+            if right.strip():
+                if not right.strip().isdigit():
+                    raise ValueError(f"无法识别页码「{raw}」")
+                end = int(right.strip())
+            else:
+                end = total
+            if start < 1 or end < 1:
+                raise ValueError("页码从 1 开始")
+            if start > end:
+                start, end = end, start
+            if start > total:
+                raise ValueError(f"起始页 {start} 超出总页数 {total}")
+            end = min(end, total)
+            for page in range(start, end + 1):
+                if page not in seen:
+                    pages.append(page)
+                    seen.add(page)
+            continue
+        if not raw.isdigit():
+            raise ValueError(f"无法识别页码「{raw}」")
+        page = int(raw)
+        if page < 1 or page > total:
+            raise ValueError(f"第 {page} 页不存在（共 {total} 页）")
+        if page not in seen:
+            pages.append(page)
+            seen.add(page)
+    return pages
+
+
+def parse_named_split_spec(spec: str, total: int) -> list[tuple[list[int], str]]:
+    """
+    手动拆分方案：每行（或分号）一份。
+    例：
+      1-8 封面
+      9-15,18 证据
+      16-
+    """
+    parts: list[tuple[list[int], str]] = []
+    for raw_line in re.split(r"[\n;；]+", spec or ""):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens = line.split()
+        page_bits: list[str] = []
+        name_bits: list[str] = []
+        taking_pages = True
+        for tok in tokens:
+            pieces = [p for p in re.split(r"[,，、]+", tok) if p]
+            if taking_pages and pieces and all(_is_page_token(p) for p in pieces):
+                page_bits.extend(pieces)
+            else:
+                taking_pages = False
+                name_bits.append(tok)
+        if not page_bits:
+            raise ValueError(f"这一行没有页码：{line}")
+        pages = parse_pages_expr(",".join(page_bits), total)
+        if not pages:
+            raise ValueError(f"这一行没有有效页码：{line}")
+        parts.append((pages, " ".join(name_bits).strip()))
+    if not parts:
+        raise ValueError("请至少指定一段页码")
+    return parts
+
+
+def parse_split_after(spec: str, total: int) -> list[tuple[list[int], str]]:
+    """在指定页之后切开，例如 8,15 → 1-8 / 9-15 / 16-末页。"""
+    nums: list[int] = []
+    for raw in re.split(r"[,，、;；\s]+", (spec or "").strip()):
+        if not raw:
+            continue
+        if not raw.isdigit():
+            raise ValueError(f"切开位置请填写页码数字，不能是「{raw}」")
+        page = int(raw)
+        if page < 1 or page > total:
+            raise ValueError(f"第 {page} 页不存在（共 {total} 页）")
+        nums.append(page)
+    if not nums:
+        raise ValueError("请填写要切开的页码，例如：8, 15")
+    cuts = sorted({n for n in nums if n < total})
+    if not cuts:
+        raise ValueError("切开位置不能只写最后一页")
+    edges = [0] + cuts + [total]
+    parts: list[tuple[list[int], str]] = []
+    for i in range(len(edges) - 1):
+        start, end = edges[i] + 1, edges[i + 1]
+        parts.append((list(range(start, end + 1)), ""))
+    return parts
+
+
+def add_leftover_split_part(
+    parts: list[tuple[list[int], str]], total: int
+) -> list[tuple[list[int], str]]:
+    covered: set[int] = set()
+    for pages, _name in parts:
+        covered.update(pages)
+    rest = [p for p in range(1, total + 1) if p not in covered]
+    if rest:
+        return list(parts) + [(rest, "剩余")]
+    return list(parts)
+
+
+def describe_pages(pages: list[int]) -> str:
+    """把 [1,2,3,5,8,9] 显示成「1-3, 5, 8-9」。"""
+    if not pages:
+        return "（无）"
+    runs: list[str] = []
+    start = prev = pages[0]
+    for page in pages[1:]:
+        if page == prev + 1:
+            prev = page
+            continue
+        runs.append(f"{start}-{prev}" if start != prev else str(start))
+        start = prev = page
+    runs.append(f"{start}-{prev}" if start != prev else str(start))
+    return ", ".join(runs)
+
+
+def _safe_filename_part(name: str) -> str:
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", name or "").strip(" ._")
+    return cleaned[:40]
+
+
+def _insert_selected_pages(
+    dest: pymupdf.Document, src: pymupdf.Document, pages: list[int]
+) -> None:
+    """按 1-based 页码插入，连续页合并为一次 insert_pdf。"""
+    i = 0
+    while i < len(pages):
+        j = i
+        while j + 1 < len(pages) and pages[j + 1] == pages[j] + 1:
+            j += 1
+        dest.insert_pdf(src, from_page=pages[i] - 1, to_page=pages[j] - 1)
+        i = j + 1
+
+
+def _split_output_path(
+    output_dir: Path,
+    stem: str,
+    pages: list[int],
+    name: str,
+    used: set[Path],
+) -> Path:
+    first, last = pages[0], pages[-1]
+    contiguous = pages == list(range(first, last + 1))
+    page_tag = f"p{first}-{last}" if contiguous else f"p{first}等{len(pages)}页"
+    extra = f"_{_safe_filename_part(name)}" if _safe_filename_part(name) else ""
+    candidate = output_dir / f"{stem}{extra}_{page_tag}.pdf"
+    idx = 2
+    while candidate.resolve() in used:
+        candidate = output_dir / f"{stem}{extra}_{page_tag}_{idx}.pdf"
+        idx += 1
+    used.add(candidate.resolve())
+    return candidate
+
+
+def split_pdf(
+    input_path: str | Path,
+    output_dir: str | Path | None = None,
+    *,
+    password: str = "",
+    pages_per_file: Optional[int] = None,
+    ranges: Optional[list[tuple[int, int]]] = None,
+    parts: Optional[list[tuple[list[int], str]]] = None,
+    include_leftover: bool = False,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> list[Path]:
+    """
+    拆分 PDF。
+    - pages_per_file: 每份 N 页
+    - ranges: 显式页码范围列表（1-based inclusive），如 [(1,3), (4,10)]
+    - parts: 手动方案，每项为 (1-based 页码列表, 可选文件名)
+    三者必选其一。
+    """
+    input_path = Path(input_path).expanduser().resolve()
+    if output_dir is None:
+        output_dir = input_path.parent
+    else:
+        output_dir = Path(output_dir).expanduser().resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+    src = _open_doc(input_path, password)
+    outputs: list[Path] = []
+    try:
+        total_pages = src.page_count
+        jobs: list[tuple[list[int], str]] = []
+        if parts:
+            jobs = [(list(pages), name or "") for pages, name in parts if pages]
+        elif ranges:
+            for a, b in ranges:
+                start = max(1, a)
+                end = min(total_pages, b)
+                if start <= end:
+                    jobs.append((list(range(start, end + 1)), ""))
+        elif pages_per_file and pages_per_file > 0:
+            n = pages_per_file
+            for start in range(1, total_pages + 1, n):
+                jobs.append((list(range(start, min(start + n - 1, total_pages) + 1)), ""))
+        else:
+            raise ValueError("请指定 pages_per_file、ranges 或手动页码方案")
+
+        if include_leftover:
+            jobs = add_leftover_split_part(jobs, total_pages)
+        if not jobs:
+            raise ValueError("没有可拆出的页面")
+
+        used: set[Path] = set()
+        for idx, (pages, name) in enumerate(jobs, 1):
+            cleaned: list[int] = []
+            seen: set[int] = set()
+            for page in pages:
+                if page < 1 or page > total_pages:
+                    raise ValueError(f"第 {page} 页不存在（共 {total_pages} 页）")
+                if page not in seen:
+                    cleaned.append(page)
+                    seen.add(page)
+            if not cleaned:
+                continue
+            label = describe_pages(cleaned)
+            if progress:
+                progress((idx - 1) / max(len(jobs), 1), f"拆分 {label}")
+            out = pymupdf.open()
+            try:
+                _insert_selected_pages(out, src, cleaned)
+                out_path = _split_output_path(
+                    output_dir, input_path.stem, cleaned, name, used
+                )
+                tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+                out.save(tmp.as_posix(), garbage=4, deflate=True, clean=True)
+                tmp.replace(out_path)
+                outputs.append(out_path)
+            finally:
+                out.close()
+        if progress:
+            progress(1.0, f"拆分完成（{len(outputs)} 个文件）")
+        return outputs
+    finally:
+        src.close()
+
+
+def images_to_pdf(
+    image_paths: Iterable[str | Path],
+    output_path: str | Path,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> Path:
+    """将图片按顺序合成一个 PDF（每图一页，按图片像素尺寸换算点）。"""
+    paths = [Path(p).expanduser().resolve() for p in image_paths]
+    if not paths:
+        raise ValueError("请选择至少一张图片")
+    output_path = Path(output_path).expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    doc = pymupdf.open()
+    try:
+        total = len(paths)
+        for i, path in enumerate(paths):
+            if progress:
+                progress(i / max(total, 1), f"加入图片 {path.name}")
+            if path.suffix.lower() not in IMAGE_EXTENSIONS:
+                raise ValueError(f"不支持的图片格式: {path.name}")
+            img = Image.open(path)
+            if img.mode in ("RGBA", "P"):
+                img = img.convert("RGB")
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            w_px, h_px = img.size
+            # 假设 150 DPI 换算到 PDF 点
+            w_pt = w_px * 72 / 150
+            h_pt = h_px * 72 / 150
+            page = doc.new_page(width=w_pt, height=h_pt)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=90, optimize=True)
+            page.insert_image(page.rect, stream=buf.getvalue())
+        tmp = output_path.with_suffix(output_path.suffix + ".tmp")
+        doc.save(tmp.as_posix(), garbage=4, deflate=True)
+        tmp.replace(output_path)
+        if progress:
+            progress(1.0, "图片转 PDF 完成")
+        return output_path
+    finally:
+        doc.close()
+
+
+def _find_libreoffice() -> Optional[str]:
+    candidates = [
+        "soffice",
+        "libreoffice",
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ]
+    for c in candidates:
+        if os.path.sep in c or c.endswith(".exe"):
+            if Path(c).exists():
+                return c
+        else:
+            found = shutil.which(c)
+            if found:
+                return found
+    return None
+
+
+def office_to_pdf(
+    input_path: str | Path,
+    output_path: str | Path | None = None,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> Path:
+    """
+    将 Word/ODT/RTF 转为 PDF。
+    优先使用本机 LibreOffice；macOS/Windows 若装有 Microsoft Word 也可尝试自动化。
+    """
+    input_path = Path(input_path).expanduser().resolve()
+    if input_path.suffix.lower() not in OFFICE_EXTENSIONS:
+        raise ValueError(f"不支持的办公文档格式: {input_path.suffix}")
+    if output_path is None:
+        output_path = input_path.with_suffix(".pdf")
+    else:
+        output_path = Path(output_path).expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if progress:
+        progress(0.05, "转换办公文档…")
+
+    soffice = _find_libreoffice()
+    if soffice:
+        with tempfile.TemporaryDirectory() as td:
+            cmd = [
+                soffice,
+                "--headless",
+                "--nologo",
+                "--nofirststartwizard",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                td,
+                str(input_path),
+            ]
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=180
+            )
+            produced = Path(td) / f"{input_path.stem}.pdf"
+            if proc.returncode != 0 or not produced.exists():
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"LibreOffice 转换失败: {err or '未知错误'}")
+            shutil.copy2(produced, output_path)
+        if progress:
+            progress(1.0, "转换完成")
+        return output_path
+
+    # Microsoft Word 自动化兜底
+    if sys.platform == "darwin":
+        script = f'''
+        set inFile to POSIX file "{input_path.as_posix()}"
+        set outFile to POSIX file "{output_path.as_posix()}"
+        tell application "Microsoft Word"
+          activate
+          open inFile
+          set theDoc to active document
+          save as theDoc file name outFile file format format PDF
+          close theDoc saving no
+        end tell
+        '''
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if proc.returncode == 0 and output_path.exists():
+                if progress:
+                    progress(1.0, "转换完成")
+                return output_path
+        except Exception:
+            pass
+
+    if sys.platform.startswith("win"):
+        try:
+            import win32com.client  # type: ignore
+
+            word = win32com.client.Dispatch("Word.Application")
+            word.Visible = False
+            try:
+                doc = word.Documents.Open(str(input_path))
+                doc.SaveAs(str(output_path), FileFormat=17)  # wdFormatPDF
+                doc.Close(False)
+            finally:
+                word.Quit()
+            if output_path.exists():
+                if progress:
+                    progress(1.0, "转换完成")
+                return output_path
+        except Exception:
+            pass
+
+    raise RuntimeError(
+        "未找到可用的 Word/LibreOffice 转换方式。\n"
+        "请安装 LibreOffice（推荐）或 Microsoft Word 后重试。"
+    )
+
+
+def compress_pdf_to_target(
+    input_path: str | Path,
+    output_path: str | Path | None = None,
+    options: Optional[CompressOptions] = None,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> CompressResult:
+    """按目标体积自动降档尝试压缩；达不到则返回体积最小的一次结果。"""
+    options = options or CompressOptions()
+    if not options.target_size_mb or options.target_size_mb <= 0:
+        return compress_pdf(input_path, output_path, options, progress)
+
+    target_bytes = int(options.target_size_mb * 1024 * 1024)
+    input_path = Path(input_path).expanduser().resolve()
+    if output_path is None:
+        output_path = input_path.with_name(
+            f"{input_path.stem}{_default_suffix(options)}.pdf"
+        )
+    else:
+        output_path = Path(output_path).expanduser().resolve()
+
+    ladder: list[tuple[str, int, int, str]] = []
+    seen: set[tuple[int, int, str]] = set()
+
+    def add_step(label: str, q: int, d: int, mode: str) -> None:
+        key = (q, d, mode)
+        if key not in seen:
+            seen.add(key)
+            ladder.append((label, q, d, mode))
+
+    add_step("当前设置", options.quality, options.dpi, options.mode)
+    for name in ("balanced", "high", "extreme"):
+        q, d, _ = PRESETS[name]
+        add_step(name, q, d, "smart")
+    for name in ("high", "extreme"):
+        q, d, _ = PRESETS[name]
+        add_step(f"{name}+rebuild", q, d, "rebuild")
+
+    best: Optional[CompressResult] = None
+    best_tmp: Optional[Path] = None
+    work_dir = Path(tempfile.mkdtemp(prefix="pdf_shrink_target_"))
+    try:
+        total = len(ladder)
+        for i, (label, q, d, mode) in enumerate(ladder):
+            if options.mode == "security":
+                # 仅处理密码时不做体积阶梯
+                break
+            trial_opts = CompressOptions(**{
+                f.name: getattr(options, f.name) for f in fields(options)
+            })
+            trial_opts.quality = q
+            trial_opts.dpi = d
+            trial_opts.mode = mode
+            trial_opts.target_size_mb = None  # 避免递归
+            trial_opts.overwrite = False
+            trial_out = work_dir / f"trial_{i}.pdf"
+
+            def _p(ratio: float, msg: str, index=i, name=label) -> None:
+                if progress:
+                    overall = (index + ratio) / total
+                    progress(overall, f"目标体积尝试 [{name}] {msg}")
+
+            result = compress_pdf(input_path, trial_out, trial_opts, progress=_p)
+            if best is None or result.compressed_size < best.compressed_size:
+                if best_tmp and best_tmp.exists():
+                    best_tmp.unlink(missing_ok=True)
+                keep = work_dir / f"best_{i}.pdf"
+                if trial_out.exists():
+                    trial_out.replace(keep)
+                    best_tmp = keep
+                    best = CompressResult(
+                        input_path=result.input_path,
+                        output_path=keep,
+                        pages=result.pages,
+                        original_size=result.original_size,
+                        compressed_size=result.compressed_size,
+                        skipped=result.skipped,
+                        message=result.message,
+                        security_note=result.security_note,
+                    )
+            elif trial_out.exists():
+                trial_out.unlink(missing_ok=True)
+
+            if best and best.compressed_size <= target_bytes:
+                break
+
+        if best is None or best_tmp is None or not best_tmp.exists():
+            # 回退普通压缩
+            return compress_pdf(input_path, output_path, options, progress)
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(best_tmp, output_path)
+        final_path = output_path
+        note = best.security_note or ""
+        if best.compressed_size <= target_bytes:
+            msg = f"已压到目标体积 ≤ {options.target_size_mb:g} MB"
+        else:
+            msg = (
+                f"未能压到 ≤ {options.target_size_mb:g} MB，"
+                f"已输出最小结果 {human_size(best.compressed_size)}"
+            )
+            note = (note + "；" if note else "") + "未达目标体积"
+
+        if options.overwrite:
+            final_path = _overwrite_with_backup(
+                input_path, output_path, backup=options.backup
+            )
+            note = (note + "；" if note else "") + (
+                "已覆盖原文件" + ("（已备份 .bak）" if options.backup else "")
+            )
+
+        if progress:
+            progress(1.0, msg)
+
+        return CompressResult(
+            input_path=input_path,
+            output_path=final_path,
+            pages=best.pages,
+            original_size=best.original_size,
+            compressed_size=final_path.stat().st_size,
+            skipped=False,
+            message=msg,
+            security_note=note,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def collect_convertible(
+    paths: Iterable[str | Path], recursive: bool = False
+) -> tuple[list[Path], list[Path]]:
+    """收集图片与办公文档，返回 (images, office_docs)。"""
+    images: list[Path] = []
+    office: list[Path] = []
+    for p in paths:
+        path = Path(p).expanduser().resolve()
+        candidates: list[Path] = []
+        if path.is_file():
+            candidates = [path]
+        elif path.is_dir():
+            it = path.rglob("*") if recursive else path.iterdir()
+            candidates = [x for x in it if x.is_file()]
+        for item in candidates:
+            if item.name.startswith("._"):
+                continue
+            suf = item.suffix.lower()
+            if suf in IMAGE_EXTENSIONS:
+                images.append(item)
+            elif suf in OFFICE_EXTENSIONS:
+                office.append(item)
+    # 去重保序
+    def uniq(items: list[Path]) -> list[Path]:
+        seen = set()
+        out: list[Path] = []
+        for x in items:
+            k = x.resolve()
+            if k not in seen:
+                seen.add(k)
+                out.append(x)
+        return out
+
+    return uniq(images), uniq(office)
 
 
 def _open_in_file_manager(path: Path) -> None:
@@ -1130,6 +2143,77 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="设置新密码时禁止复制（仅 --security set）",
     )
+    parser.add_argument(
+        "--target-mb",
+        type=float,
+        default=None,
+        help="目标体积（MB），自动尝试更强压缩档位",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="用结果覆盖原文件",
+    )
+    parser.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="覆盖原文件时不生成 .bak 备份",
+    )
+    parser.add_argument(
+        "--remove-blank",
+        action="store_true",
+        help="去除空白页",
+    )
+    parser.add_argument(
+        "--rotate",
+        type=int,
+        choices=[0, 90, 180, 270],
+        default=0,
+        help="页面旋转角度",
+    )
+    parser.add_argument("--header", default="", help="页眉文本，可用 {page}{total}{name}")
+    parser.add_argument("--footer", default="", help="页脚文本，可用 {page}{total}{name}")
+    parser.add_argument(
+        "--page-numbers",
+        action="store_true",
+        help="添加页码（页脚 {page}/{total}）",
+    )
+    parser.add_argument(
+        "--merge",
+        metavar="OUTPUT",
+        help="将输入的多个 PDF 合并为指定输出文件",
+    )
+    parser.add_argument(
+        "--split-every",
+        type=int,
+        metavar="N",
+        help="按每 N 页拆分 PDF",
+    )
+    parser.add_argument(
+        "--split-ranges",
+        metavar="SPEC",
+        help='按页码手动拆分，例如 "1-8;9-15 证据;16-"',
+    )
+    parser.add_argument(
+        "--split-after",
+        metavar="PAGES",
+        help='在指定页之后切开，例如 "8,15"',
+    )
+    parser.add_argument(
+        "--split-extract",
+        metavar="PAGES",
+        help='抽取指定页到一个文件，例如 "1-3,7,10-12"',
+    )
+    parser.add_argument(
+        "--images-to-pdf",
+        metavar="OUTPUT",
+        help="将输入图片合并为 PDF",
+    )
+    parser.add_argument(
+        "--office-to-pdf",
+        action="store_true",
+        help="将 Word/ODT/RTF 转为 PDF（需本机 LibreOffice 或 Word）",
+    )
     parser.add_argument("-r", "--recursive", action="store_true", help="递归扫描目录中的 PDF")
     parser.add_argument(
         "--suffix",
@@ -1146,7 +2230,117 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _cli_progress(ratio: float, msg: str) -> None:
+    bar_len = 24
+    filled = int(bar_len * ratio)
+    bar = "█" * filled + "░" * (bar_len - filled)
+    print(f"\r  [{bar}] {ratio * 100:5.1f}%  {msg}   ", end="", flush=True)
+
+
 def run_cli(args: argparse.Namespace) -> int:
+    # ---- 特殊任务：合并 / 拆分 / 图片转PDF / Office转PDF ----
+    if args.images_to_pdf:
+        images, _ = collect_convertible(args.inputs, recursive=args.recursive)
+        if not images:
+            print("未找到图片文件。")
+            return 1
+        out = Path(args.images_to_pdf).expanduser()
+        try:
+            result = images_to_pdf(images, out, progress=_cli_progress)
+            print()
+            print(f"  → 已生成: {result}")
+            return 0
+        except Exception as e:
+            print()
+            print(f"  ✗ 失败: {e}")
+            return 1
+
+    if args.office_to_pdf:
+        _, office_docs = collect_convertible(args.inputs, recursive=args.recursive)
+        if not office_docs:
+            print("未找到 Word/ODT/RTF 文件。")
+            return 1
+        for doc in office_docs:
+            out = Path(args.output).expanduser() if args.output and len(office_docs) == 1 else doc.with_suffix(".pdf")
+            print(f"转换: {doc.name}")
+            try:
+                result = office_to_pdf(doc, out, progress=_cli_progress)
+                print()
+                print(f"  → {result}")
+            except Exception as e:
+                print()
+                print(f"  ✗ 失败: {e}")
+                return 1
+        return 0
+
+    if args.merge:
+        pdfs = collect_pdfs(args.inputs, recursive=args.recursive)
+        if len(pdfs) < 1:
+            print("未找到可合并的 PDF。")
+            return 1
+        out = Path(args.merge).expanduser()
+        try:
+            result = merge_pdfs(
+                pdfs, out, password=args.password or "", progress=_cli_progress
+            )
+            print()
+            print(f"  → 已合并 {len(pdfs)} 个文件 → {result}")
+            return 0
+        except Exception as e:
+            print()
+            print(f"  ✗ 失败: {e}")
+            return 1
+
+    split_modes = [
+        bool(args.split_every),
+        bool(args.split_ranges),
+        bool(args.split_after),
+        bool(args.split_extract),
+    ]
+    if sum(split_modes) > 1:
+        print("请只选择一种拆分方式：--split-every / --split-ranges / --split-after / --split-extract")
+        return 1
+    if any(split_modes):
+        pdfs = collect_pdfs(args.inputs, recursive=args.recursive)
+        if not pdfs:
+            print("未找到 PDF 文件。")
+            return 1
+        out_dir = Path(args.output).expanduser() if args.output else None
+        for pdf in pdfs:
+            print(f"拆分: {pdf.name}")
+            try:
+                kwargs: dict = {
+                    "password": args.password or "",
+                    "progress": _cli_progress,
+                }
+                if args.split_every:
+                    kwargs["pages_per_file"] = args.split_every
+                else:
+                    src = _open_doc(pdf, args.password or "")
+                    try:
+                        total = src.page_count
+                    finally:
+                        src.close()
+                    if args.split_ranges:
+                        kwargs["parts"] = parse_named_split_spec(args.split_ranges, total)
+                    elif args.split_after:
+                        kwargs["parts"] = parse_split_after(args.split_after, total)
+                    else:
+                        pages = parse_pages_expr(args.split_extract, total)
+                        if not pages:
+                            raise ValueError("抽取页码为空")
+                        kwargs["parts"] = [(pages, "摘录")]
+                outs = split_pdf(pdf, out_dir or pdf.parent, **kwargs)
+                print()
+                print(f"  → {len(outs)} 个文件")
+                for p in outs:
+                    print(f"    {p}")
+            except Exception as e:
+                print()
+                print(f"  ✗ 失败: {e}")
+                return 1
+        return 0
+
     quality, dpi = apply_preset(args.preset)
     if args.quality is not None:
         quality = max(1, min(95, args.quality))
@@ -1159,7 +2353,6 @@ def run_cli(args: argparse.Namespace) -> int:
         print("错误: 使用 --security set 时必须通过 --set-password 指定输出密码。")
         return 1
     if new_password and security != SECURITY_SET:
-        # 用户只写了 --set-password，自动切换到 set
         security = SECURITY_SET
 
     options = CompressOptions(
@@ -1175,6 +2368,14 @@ def run_cli(args: argparse.Namespace) -> int:
         new_password=new_password,
         allow_print=not args.deny_print,
         allow_copy=not args.deny_copy,
+        target_size_mb=args.target_mb,
+        overwrite=bool(args.overwrite),
+        backup=not bool(args.no_backup),
+        remove_blank_pages=bool(args.remove_blank),
+        rotate=int(args.rotate or 0),
+        header_text=args.header or "",
+        footer_text=args.footer or "",
+        add_page_numbers=bool(args.page_numbers),
     )
     suffix = args.suffix or _default_suffix(options)
 
@@ -1186,9 +2387,20 @@ def run_cli(args: argparse.Namespace) -> int:
     output_arg = Path(args.output).expanduser() if args.output else None
     results: list[CompressResult] = []
     used_outputs: set[Path] = set()
+    compress_fn = (
+        compress_pdf_to_target if options.target_size_mb else compress_pdf
+    )
 
     for idx, pdf in enumerate(pdfs, 1):
-        if len(pdfs) == 1 and output_arg and output_arg.suffix.lower() == ".pdf":
+        if options.overwrite:
+            # 先写到临时名，compress 内部再覆盖
+            out = default_output_for(
+                pdf,
+                output_arg if output_arg and output_arg.suffix.lower() != ".pdf" else (output_arg.parent if output_arg else None),
+                suffix=suffix + "_tmp",
+                used_outputs=used_outputs,
+            )
+        elif len(pdfs) == 1 and output_arg and output_arg.suffix.lower() == ".pdf":
             out = output_arg
         else:
             if output_arg is None:
@@ -1203,14 +2415,8 @@ def run_cli(args: argparse.Namespace) -> int:
 
         print(f"[{idx}/{len(pdfs)}] {pdf.name}")
 
-        def _progress(ratio: float, msg: str) -> None:
-            bar_len = 24
-            filled = int(bar_len * ratio)
-            bar = "█" * filled + "░" * (bar_len - filled)
-            print(f"\r  [{bar}] {ratio * 100:5.1f}%  {msg}   ", end="", flush=True)
-
         try:
-            result = compress_pdf(pdf, out, options, progress=_progress)
+            result = compress_fn(pdf, out, options, progress=_cli_progress)
             print()
             results.append(result)
             if result.skipped:
@@ -1222,6 +2428,8 @@ def run_cli(args: argparse.Namespace) -> int:
                 )
             if result.security_note:
                 print(f"  → 安全: {result.security_note}")
+            if result.message and not result.skipped:
+                print(f"  → {result.message}")
         except Exception as e:
             print()
             print(f"  ✗ 失败: {e}")
@@ -1266,16 +2474,33 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
 
     root = tkdnd_mod.Tk() if tkdnd_mod else tk.Tk()
     root.title(f"{APP_NAME} v{APP_VERSION} — {APP_EDITION}")
-    root.minsize(720, 700)
-    root.geometry("820x760")
+    root.minsize(780, 780)
+    root.geometry("900x860")
+
+    # 设置窗口图标（打包后的 macOS .app 已由系统原生加载 1024px .icns，避免被小图覆盖）
+    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+        try:
+            base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+            for cand in (
+                base_dir / "assets" / "icon_app.png",
+                Path(__file__).resolve().parent / "assets" / "icon_app.png",
+                base_dir / "icons" / "app_icon_master.png",
+            ):
+                if cand.is_file():
+                    icon_img = tk.PhotoImage(file=str(cand))
+                    root.iconphoto(True, icon_img)
+                    root._app_icon_img = icon_img  # type: ignore[attr-defined]
+                    break
+        except Exception:
+            pass
 
     def show_about() -> None:
         messagebox.showinfo(
             f"关于 {APP_NAME}",
             f"{APP_NAME} v{APP_VERSION}\n"
             f"{APP_EDITION}\n\n"
-            "轻量、高清晰度 PDF 压缩工具，支持直接拖入 PDF 文件或文件夹。\n"
-            "可移除/保留/设置 PDF 打开密码与权限限制。\n\n"
+            "轻量 PDF 工具：压缩、合并拆分、去空白页、旋转、页码、\n"
+            "图片/Word 转 PDF，以及密码移除/保留/设置。\n\n"
             f"{APP_COPYRIGHT}\n"
             f"作者：{APP_AUTHOR}｜保留所有权利。",
             parent=root,
@@ -1288,10 +2513,12 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             pass
 
     files: list[Path] = []
+    convert_files: list[Path] = []  # 图片 / Word
     file_security: dict[Path, PdfSecurityInfo] = {}
     remembered_passwords: list[str] = []  # 会话内记住的打开密码（不落盘）
     last_output_dir: Optional[Path] = None
     busy = tk.BooleanVar(value=False)
+    prefs = load_prefs()
 
     main = ttk.Frame(root, padding=12)
     main.pack(fill=tk.BOTH, expand=True)
@@ -1340,6 +2567,9 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     start_btn = ttk.Button(action_row, text="开始压缩", default="active", width=14)
     start_btn.pack(side=tk.RIGHT)
 
+    preview_btn = ttk.Button(action_row, text="预览对比", width=10)
+    preview_btn.pack(side=tk.RIGHT, padx=(0, 8))
+
     open_out_btn = ttk.Button(action_row, text="打开输出目录", state=tk.DISABLED)
     open_out_btn.pack(side=tk.RIGHT, padx=(0, 8))
 
@@ -1367,22 +2597,34 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     log.pack(side=tk.LEFT, fill=tk.X, expand=True)
     log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
-    # ---- 3. 压缩选项 ----
-    opt = ttk.LabelFrame(main, text="压缩选项", padding=8)
-    opt.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+    # ---- 3. 功能选项（多页签）----
+    notebook = ttk.Notebook(main)
+    notebook.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+
+    tab_compress = ttk.Frame(notebook, padding=8)
+    tab_merge = ttk.Frame(notebook, padding=8)
+    tab_tools = ttk.Frame(notebook, padding=8)
+    tab_convert = ttk.Frame(notebook, padding=8)
+    notebook.add(tab_compress, text="压缩与安全")
+    notebook.add(tab_merge, text="合并 / 拆分")
+    notebook.add(tab_tools, text="整理与页码")
+    notebook.add(tab_convert, text="图片 / Word 转 PDF")
+
+    opt = tab_compress  # 兼容后续打包到压缩页
 
     preset_keys = list(PRESETS.keys())
     preset_items = [f"{k} — {PRESET_LABELS[k]}" for k in preset_keys]
-    preset_key_var = tk.StringVar(value="balanced")
-    preset_display_var = tk.StringVar(value=preset_items[2])
-    mode_var = tk.StringVar(value="smart")
-    quality_var = tk.IntVar(value=72)
-    dpi_var = tk.IntVar(value=150)
-    gray_var = tk.BooleanVar(value=False)
-    meta_var = tk.BooleanVar(value=True)
+    preset_key_var = tk.StringVar(value=str(prefs.get("preset", "balanced")))
+    _preset_idx = preset_keys.index(preset_key_var.get()) if preset_key_var.get() in preset_keys else 2
+    preset_display_var = tk.StringVar(value=preset_items[_preset_idx])
+    mode_var = tk.StringVar(value=str(prefs.get("mode", "smart")))
+    quality_var = tk.IntVar(value=int(prefs.get("quality", 72)))
+    dpi_var = tk.IntVar(value=int(prefs.get("dpi", 150)))
+    gray_var = tk.BooleanVar(value=bool(prefs.get("grayscale", False)))
+    meta_var = tk.BooleanVar(value=bool(prefs.get("remove_metadata", True)))
     open_password_var = tk.StringVar(value="")
     show_open_pw_var = tk.BooleanVar(value=False)
-    security_var = tk.StringVar(value=SECURITY_REMOVE)
+    security_var = tk.StringVar(value=str(prefs.get("security", SECURITY_REMOVE)))
     new_password_var = tk.StringVar(value="")
     new_password2_var = tk.StringVar(value="")
     show_new_pw_var = tk.BooleanVar(value=False)
@@ -1390,6 +2632,52 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     allow_copy_var = tk.BooleanVar(value=True)
     out_dir_var = tk.StringVar(value="")
     out_dir_is_placeholder = True
+    page_from_var = tk.StringVar(value="")
+    page_to_var = tk.StringVar(value="")
+    target_mb_var = tk.StringVar(value=str(prefs.get("target_mb", "")))
+    target_enable_var = tk.BooleanVar(value=bool(prefs.get("target_enable", False)))
+    overwrite_var = tk.BooleanVar(value=bool(prefs.get("overwrite", False)))
+    backup_var = tk.BooleanVar(value=bool(prefs.get("backup", True)))
+    remove_blank_var = tk.BooleanVar(value=bool(prefs.get("remove_blank", False)))
+    rotate_var = tk.StringVar(value=str(prefs.get("rotate", "0")))
+    header_enable_var = tk.BooleanVar(value=bool(prefs.get("header_enable", False)))
+    header_var = tk.StringVar(value=str(prefs.get("header", "")))
+    footer_var = tk.StringVar(value=str(prefs.get("footer", "")))
+    # 页码样式：none / simple / cn / dash / custom
+    page_num_style_var = tk.StringVar(value=str(prefs.get("page_num_style", "none")))
+    if prefs.get("page_numbers") and page_num_style_var.get() == "none":
+        page_num_style_var.set("cn")
+    split_every_var = tk.StringVar(value=str(prefs.get("split_every", "1")))
+
+    ROTATE_LABELS = [
+        ("不旋转", "0"),
+        ("顺时针转 90°", "90"),
+        ("上下颠倒 180°", "180"),
+        ("逆时针转 90°", "270"),
+    ]
+    rotate_label_to_value = {lab: val for lab, val in ROTATE_LABELS}
+    rotate_value_to_label = {val: lab for lab, val in ROTATE_LABELS}
+    rotate_display_var = tk.StringVar(
+        value=rotate_value_to_label.get(rotate_var.get(), "不旋转")
+    )
+
+    PAGE_NUM_STYLES = [
+        ("none", "不添加页码", ""),
+        ("simple", "简式：1 / 10", "{page} / {total}"),
+        ("cn", "中文：第 1 页 / 共 10 页", "第 {page} 页 / 共 {total} 页"),
+        ("dash", "居中短横：- 1 -", "- {page} -"),
+        ("custom", "自定义页脚…", None),
+    ]
+    page_num_labels = [lab for _k, lab, _t in PAGE_NUM_STYLES]
+    page_num_key_by_label = {lab: key for key, lab, _t in PAGE_NUM_STYLES}
+    page_num_template_by_key = {key: tmpl for key, _lab, tmpl in PAGE_NUM_STYLES}
+    _pn_key = page_num_style_var.get()
+    _pn_lab = next(
+        (lab for key, lab, _t in PAGE_NUM_STYLES if key == _pn_key),
+        page_num_labels[0],
+    )
+    page_num_display_var = tk.StringVar(value=_pn_lab)
+    page_preview_var = tk.StringVar(value="")
 
     row1 = ttk.Frame(opt)
     row1.pack(fill=tk.X)
@@ -1403,7 +2691,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     )
     preset_combo.pack(side=tk.LEFT, padx=(4, 6))
 
-    preset_hint = tk.StringVar(value=PRESETS["balanced"][2])
+    preset_hint = tk.StringVar(value=PRESETS.get(preset_key_var.get(), PRESETS["balanced"])[2])
     ttk.Label(row1, textvariable=preset_hint, foreground="#555555").pack(
         side=tk.LEFT, padx=(4, 0)
     )
@@ -1419,7 +2707,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             preset_hint.set(desc)
 
     preset_combo.bind("<<ComboboxSelected>>", on_preset_selected)
-    preset_combo.current(2)
+    preset_combo.current(_preset_idx)
 
     row2 = ttk.Frame(opt)
     row2.pack(fill=tk.X, pady=(6, 0))
@@ -1446,6 +2734,23 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     gray_chk.pack(side=tk.LEFT, padx=(0, 12))
     ttk.Checkbutton(row3, text="清除元数据", variable=meta_var).pack(
         side=tk.LEFT, padx=(0, 14)
+    )
+
+    row3b = ttk.Frame(opt)
+    row3b.pack(fill=tk.X, pady=(6, 0))
+    ttk.Label(row3b, text="页码范围:").pack(side=tk.LEFT)
+    ttk.Entry(row3b, textvariable=page_from_var, width=5).pack(side=tk.LEFT, padx=(4, 2))
+    ttk.Label(row3b, text="—").pack(side=tk.LEFT)
+    ttk.Entry(row3b, textvariable=page_to_var, width=5).pack(side=tk.LEFT, padx=(2, 8))
+    ttk.Label(row3b, text="（留空=全部）", foreground="#666666").pack(side=tk.LEFT, padx=(0, 12))
+    ttk.Checkbutton(
+        row3b, text="目标体积", variable=target_enable_var
+    ).pack(side=tk.LEFT)
+    ttk.Entry(row3b, textvariable=target_mb_var, width=6).pack(side=tk.LEFT, padx=(4, 2))
+    ttk.Label(row3b, text="MB").pack(side=tk.LEFT, padx=(0, 12))
+    ttk.Checkbutton(row3b, text="覆盖原文件", variable=overwrite_var).pack(side=tk.LEFT)
+    ttk.Checkbutton(row3b, text="备份.bak", variable=backup_var).pack(
+        side=tk.LEFT, padx=(8, 0)
     )
 
     # ---- 安全选项 ----
@@ -1480,7 +2785,12 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     ttk.Label(sec_row2, text="输出安全:").pack(side=tk.LEFT)
     security_keys = [SECURITY_REMOVE, SECURITY_KEEP, SECURITY_SET]
     security_items = [SECURITY_LABELS[k] for k in security_keys]
-    security_display_var = tk.StringVar(value=SECURITY_LABELS[SECURITY_REMOVE])
+    _sec_idx = (
+        security_keys.index(security_var.get())
+        if security_var.get() in security_keys
+        else 0
+    )
+    security_display_var = tk.StringVar(value=security_items[_sec_idx])
     security_combo = ttk.Combobox(
         sec_row2,
         textvariable=security_display_var,
@@ -1489,7 +2799,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         width=22,
     )
     security_combo.pack(side=tk.LEFT, padx=(4, 8))
-    security_combo.current(0)
+    security_combo.current(_sec_idx)
 
     security_hint = tk.StringVar(
         value="压缩后输出无密码、无打印/复制限制的文件（适合分享）"
@@ -1499,7 +2809,6 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     )
 
     set_pw_frame = ttk.Frame(sec)
-    # 默认隐藏；选择「设置新密码」时再显示
 
     set_pw_row = ttk.Frame(set_pw_frame)
     set_pw_row.pack(fill=tk.X)
@@ -1547,13 +2856,18 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             set_pw_frame.pack(fill=tk.X, pady=(6, 0))
 
     security_combo.bind("<<ComboboxSelected>>", on_security_selected)
+    on_security_selected()
 
     def on_mode_changed(*_args) -> None:
         is_security = mode_var.get() == "security"
         state = tk.DISABLED if is_security else tk.NORMAL
         for w in (quality_spin, dpi_spin, gray_chk, preset_combo):
             try:
-                w.configure(state=state if w is not preset_combo else ("disabled" if is_security else "readonly"))
+                w.configure(
+                    state=state
+                    if w is not preset_combo
+                    else ("disabled" if is_security else "readonly")
+                )
             except Exception:
                 pass
         if is_security:
@@ -1606,7 +2920,13 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
 
     out_entry.bind("<FocusIn>", on_out_focus_in)
     out_entry.bind("<FocusOut>", on_out_focus_out)
-    show_out_placeholder()
+    saved_out = str(prefs.get("out_dir", "") or "")
+    if saved_out:
+        out_dir_is_placeholder = False
+        out_dir_var.set(saved_out)
+        out_entry.configure(foreground=default_entry_fg)
+    else:
+        show_out_placeholder()
 
     def choose_out_dir() -> None:
         nonlocal out_dir_is_placeholder
@@ -1622,9 +2942,267 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     ttk.Button(row4, text="浏览…", command=choose_out_dir).pack(side=tk.LEFT, padx=(0, 4))
     ttk.Button(row4, text="默认(源目录)", command=reset_out_dir).pack(side=tk.LEFT)
 
+    # ---- 合并/拆分页 ----
+    ttk.Label(
+        tab_merge,
+        text="合并：按上方列表顺序合成一个 PDF。拆分针对列表中选中的文件（未选则用第一个）。",
+        foreground="#555555",
+        wraplength=820,
+    ).pack(anchor=tk.W)
+    merge_row = ttk.Frame(tab_merge)
+    merge_row.pack(fill=tk.X, pady=(10, 0))
+    merge_btn = ttk.Button(merge_row, text="合并列表中的 PDF…")
+    merge_btn.pack(side=tk.LEFT)
+
+    split_box = ttk.LabelFrame(tab_merge, text="拆分", padding=8)
+    split_box.pack(fill=tk.X, pady=(10, 0))
+    split_row = ttk.Frame(split_box)
+    split_row.pack(fill=tk.X)
+    ttk.Label(split_row, text="每").pack(side=tk.LEFT)
+    ttk.Entry(split_row, textvariable=split_every_var, width=5).pack(side=tk.LEFT, padx=(4, 2))
+    ttk.Label(split_row, text="页切开").pack(side=tk.LEFT, padx=(0, 8))
+    split_btn = ttk.Button(split_row, text="等页拆分")
+    split_btn.pack(side=tk.LEFT)
+    split_manual_btn = ttk.Button(split_row, text="手动指定页码拆分…")
+    split_manual_btn.pack(side=tk.LEFT, padx=(10, 0))
+    ttk.Label(
+        split_box,
+        text="手动拆分可按范围各成一份、在指定页后切开，或把若干页抽成一个文件。",
+        foreground="#666666",
+        wraplength=800,
+    ).pack(anchor=tk.W, pady=(6, 0))
+
+    # ---- 页面工具页（按任务分区，可一键应用，不必先理解压缩模式）----
+    ttk.Label(
+        tab_tools,
+        text="整理扫描件、加页码时用这里。可点下方「只处理页面（不压缩）」立即生效；"
+        "若点主按钮「开始压缩」，这些选项也会一并带上。",
+        foreground="#555555",
+        wraplength=840,
+    ).pack(anchor=tk.W)
+
+    tidy_box = ttk.LabelFrame(tab_tools, text="① 页面整理", padding=8)
+    tidy_box.pack(fill=tk.X, pady=(8, 0))
+    tidy_row = ttk.Frame(tidy_box)
+    tidy_row.pack(fill=tk.X)
+    ttk.Checkbutton(
+        tidy_row,
+        text="去掉空白页（扫描件里多出来的白页）",
+        variable=remove_blank_var,
+    ).pack(side=tk.LEFT, padx=(0, 18))
+    ttk.Label(tidy_row, text="整本旋转:").pack(side=tk.LEFT)
+    rotate_combo = ttk.Combobox(
+        tidy_row,
+        textvariable=rotate_display_var,
+        values=[lab for lab, _v in ROTATE_LABELS],
+        state="readonly",
+        width=16,
+    )
+    rotate_combo.pack(side=tk.LEFT, padx=(4, 0))
+
+    def on_rotate_selected(_event=None) -> None:
+        rotate_var.set(rotate_label_to_value.get(rotate_display_var.get(), "0"))
+
+    rotate_combo.bind("<<ComboboxSelected>>", on_rotate_selected)
+
+    stamp_box = ttk.LabelFrame(tab_tools, text="② 页码与页眉", padding=8)
+    stamp_box.pack(fill=tk.X, pady=(8, 0))
+
+    pn_row = ttk.Frame(stamp_box)
+    pn_row.pack(fill=tk.X)
+    ttk.Label(pn_row, text="页码样式:").pack(side=tk.LEFT)
+    page_num_combo = ttk.Combobox(
+        pn_row,
+        textvariable=page_num_display_var,
+        values=page_num_labels,
+        state="readonly",
+        width=28,
+    )
+    page_num_combo.pack(side=tk.LEFT, padx=(4, 10))
+
+    # 固定占位容器，避免“自定义页脚”显示时跑到预览下方
+    custom_footer_slot = ttk.Frame(stamp_box)
+    custom_footer_slot.pack(fill=tk.X)
+    custom_footer_row = ttk.Frame(custom_footer_slot)
+    ttk.Label(custom_footer_row, text="自定义页脚:").pack(side=tk.LEFT)
+    custom_footer_entry = ttk.Entry(custom_footer_row, textvariable=footer_var)
+    custom_footer_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+    insert_btns = ttk.Frame(custom_footer_row)
+    insert_btns.pack(side=tk.LEFT)
+
+    def _insert_footer_token(token: str) -> None:
+        custom_footer_entry.insert(tk.INSERT, token)
+        update_page_preview()
+
+    ttk.Button(
+        insert_btns, text="页码", width=5, command=lambda: _insert_footer_token("{page}")
+    ).pack(side=tk.LEFT, padx=1)
+    ttk.Button(
+        insert_btns, text="总页", width=5, command=lambda: _insert_footer_token("{total}")
+    ).pack(side=tk.LEFT, padx=1)
+    ttk.Button(
+        insert_btns, text="文件名", width=6, command=lambda: _insert_footer_token("{name}")
+    ).pack(side=tk.LEFT, padx=1)
+
+    header_row = ttk.Frame(stamp_box)
+    header_row.pack(fill=tk.X, pady=(8, 0))
+    ttk.Checkbutton(
+        header_row, text="添加页眉", variable=header_enable_var, command=lambda: sync_header_ui()
+    ).pack(side=tk.LEFT)
+    header_entry = ttk.Entry(header_row, textvariable=header_var)
+    header_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+
+    header_quick = ttk.Frame(stamp_box)
+    header_quick.pack(fill=tk.X, pady=(4, 0))
+    ttk.Label(header_quick, text="常用页眉:", foreground="#666666").pack(side=tk.LEFT)
+
+    def _set_header_preset(text: str) -> None:
+        header_enable_var.set(True)
+        header_var.set(text)
+        sync_header_ui()
+        update_page_preview()
+
+    for label, value in (
+        ("律所名", "广西瀛桂律师事务所"),
+        ("文件名", "{name}"),
+        ("密件", "密件 · 仅供本案使用"),
+    ):
+        ttk.Button(
+            header_quick,
+            text=label,
+            width=8,
+            command=lambda v=value: _set_header_preset(v),
+        ).pack(side=tk.LEFT, padx=2)
+
+    preview_row = ttk.Frame(stamp_box)
+    preview_row.pack(fill=tk.X, pady=(8, 0))
+    ttk.Label(preview_row, text="效果预览:", foreground="#555555").pack(side=tk.LEFT)
+    ttk.Label(
+        preview_row, textvariable=page_preview_var, foreground="#1D4ED8"
+    ).pack(side=tk.LEFT, padx=(6, 0))
+
+    def _sync_page_num_style_from_display() -> None:
+        """防止 Combobox 只改了显示值、未触发事件导致样式不同步。"""
+        lab = page_num_display_var.get()
+        key = page_num_key_by_label.get(lab)
+        if key:
+            page_num_style_var.set(key)
+
+    def _resolve_footer_template() -> str:
+        _sync_page_num_style_from_display()
+        key = page_num_style_var.get() or "none"
+        if key == "none":
+            return ""
+        if key == "custom":
+            return footer_var.get()
+        return page_num_template_by_key.get(key) or ""
+
+    def _resolve_header_text() -> str:
+        text = (header_var.get() or "").strip()
+        if header_enable_var.get():
+            return header_var.get()  # 保留用户原始空格
+        # 若勾选框未勾但输入框已有内容，仍视为要加页眉（容错）
+        if text:
+            header_enable_var.set(True)
+            sync_header_ui()
+            return header_var.get()
+        return ""
+
+    def update_page_preview(*_args) -> None:
+        sample_name = files[0].stem if files else "证据目录"
+        header_txt = header_var.get() if header_enable_var.get() else ""
+        footer_txt = _resolve_footer_template()
+        parts = []
+        if header_txt:
+            parts.append(
+                "页眉「"
+                + _format_label(header_txt, 3, 12, sample_name)
+                + "」"
+            )
+        if footer_txt:
+            parts.append(
+                "页脚「"
+                + _format_label(footer_txt, 3, 12, sample_name)
+                + "」"
+            )
+        if not parts:
+            page_preview_var.set("（当前不添加页眉/页码）")
+        else:
+            page_preview_var.set("　·　".join(parts) + "　（示例第3/12页）")
+
+    def sync_header_ui() -> None:
+        header_entry.configure(
+            state=tk.NORMAL if header_enable_var.get() else tk.DISABLED
+        )
+        update_page_preview()
+
+    def on_page_num_selected(_event=None) -> None:
+        lab = page_num_display_var.get()
+        key = page_num_key_by_label.get(lab, "none")
+        page_num_style_var.set(key)
+        tmpl = page_num_template_by_key.get(key)
+        if key == "custom":
+            custom_footer_row.pack(fill=tk.X, pady=(6, 0))
+            if not footer_var.get().strip():
+                footer_var.set("第 {page} 页 / 共 {total} 页")
+        else:
+            custom_footer_row.pack_forget()
+            if tmpl:
+                footer_var.set(tmpl)
+            elif key == "none":
+                footer_var.set("")
+        update_page_preview()
+
+
+    page_num_combo.bind("<<ComboboxSelected>>", on_page_num_selected)
+    header_var.trace_add("write", lambda *_: update_page_preview())
+    footer_var.trace_add("write", lambda *_: update_page_preview())
+    on_page_num_selected()
+    sync_header_ui()
+
+    tools_action = ttk.Frame(tab_tools)
+    tools_action.pack(fill=tk.X, pady=(10, 0))
+    tools_apply_btn = ttk.Button(
+        tools_action, text="只处理页面（不压缩画质）", width=22
+    )
+    tools_apply_btn.pack(side=tk.LEFT)
+    ttk.Label(
+        tools_action,
+        text="推荐：只想去空白页 / 旋转 / 加页码时点这个，不改变清晰度。",
+        foreground="#666666",
+    ).pack(side=tk.LEFT, padx=(10, 0))
+
+    # ---- 转换页 ----
+    ttk.Label(
+        tab_convert,
+        text="将图片合成 PDF，或把 Word/ODT/RTF 转为 PDF（Word 需本机安装 LibreOffice 或 Microsoft Word）。",
+        foreground="#555555",
+        wraplength=820,
+    ).pack(anchor=tk.W)
+    convert_row = ttk.Frame(tab_convert)
+    convert_row.pack(fill=tk.X, pady=(10, 0))
+    convert_btn = ttk.Button(convert_row, text="添加图片/Word…")
+    convert_btn.pack(side=tk.LEFT)
+    images_pdf_btn = ttk.Button(convert_row, text="图片 → 合并为 PDF")
+    images_pdf_btn.pack(side=tk.LEFT, padx=(8, 0))
+    office_pdf_btn = ttk.Button(convert_row, text="Word → PDF")
+    office_pdf_btn.pack(side=tk.LEFT, padx=(8, 0))
+    convert_count_var = tk.StringVar(value="转换列表：0 个文件")
+    ttk.Label(tab_convert, textvariable=convert_count_var, foreground="#555555").pack(
+        anchor=tk.W, pady=(8, 0)
+    )
+    convert_listbox = tk.Listbox(tab_convert, height=4)
+    convert_listbox.pack(fill=tk.X, pady=(4, 0))
+
+    def refresh_convert_list() -> None:
+        convert_listbox.delete(0, tk.END)
+        for p in convert_files:
+            convert_listbox.insert(tk.END, f"{p.name}  —  {p.parent}")
+        convert_count_var.set(f"转换列表：{len(convert_files)} 个文件")
+
     # ---- 4. 顶部：待压缩文件列表（可伸缩，支持直接拖入）----
     file_frame = ttk.LabelFrame(
-        main, text="待压缩文件（可直接拖入 PDF 文件或文件夹）", padding=8
+        main, text="待处理文件（可直接拖入 PDF / 图片 / Word / 文件夹）", padding=8
     )
     file_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
@@ -1652,7 +3230,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     # 空列表时的居中拖放引导提示
     empty_hint = tk.Label(
         list_inner,
-        text="将 PDF 文件或文件夹拖到此处\n（支持同时拖入多个文件与文件夹，也可点击下方按钮添加）",
+        text="将 PDF / 图片 / Word 或文件夹拖到此处\n（PDF 进入上方列表；图片与 Word 进入「图片/Word 转 PDF」页）",
         fg="#888888",
         bg=list_bg,
         justify=tk.CENTER,
@@ -1722,14 +3300,20 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             )
             if last_output_dir is None:
                 open_out_btn.configure(state=tk.DISABLED)
+        try:
+            update_page_preview()
+        except Exception:
+            pass
 
     def add_paths(raw_paths: Iterable[str | Path], source: str = "添加") -> None:
         if busy.get():
             status_var.set("正在处理中，请稍后再添加文件。")
             return
         added = 0
+        convert_added = 0
         duplicates = 0
         existing = {f.resolve() for f in files}
+        convert_existing = {f.resolve() for f in convert_files}
         new_pdfs: list[Path] = []
 
         for raw in raw_paths:
@@ -1738,7 +3322,6 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                 continue
             p = p.resolve()
             if p.is_dir():
-                # 文件夹仅收集其中的 PDF，其他格式直接静默忽略
                 for pdf in collect_pdfs([p], recursive=True):
                     if pdf.resolve() in existing:
                         duplicates += 1
@@ -1747,6 +3330,14 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                         existing.add(pdf.resolve())
                         new_pdfs.append(pdf)
                         added += 1
+                imgs, docs = collect_convertible([p], recursive=True)
+                for item in imgs + docs:
+                    if item.resolve() in convert_existing:
+                        duplicates += 1
+                    else:
+                        convert_files.append(item)
+                        convert_existing.add(item.resolve())
+                        convert_added += 1
             elif p.is_file() and p.suffix.lower() == ".pdf" and not p.name.startswith("._"):
                 if p in existing:
                     duplicates += 1
@@ -1755,15 +3346,29 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                     existing.add(p)
                     new_pdfs.append(p)
                     added += 1
-            # 非 PDF 文件直接静默忽略，不做提示
+            elif p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS | OFFICE_EXTENSIONS:
+                if p.resolve() not in convert_existing:
+                    convert_files.append(p.resolve())
+                    convert_existing.add(p.resolve())
+                    convert_added += 1
+                else:
+                    duplicates += 1
 
         for pdf in new_pdfs:
             file_security[pdf] = inspect_pdf_security(pdf)
 
         refresh_list()
+        refresh_convert_list()
+        if convert_added:
+            try:
+                notebook.select(tab_convert)
+            except Exception:
+                pass
         parts: list[str] = []
         if added:
             parts.append(f"已{source} {added} 个 PDF 文件")
+        if convert_added:
+            parts.append(f"已加入转换列表 {convert_added} 个图片/文档")
         if duplicates:
             parts.append(f"跳过 {duplicates} 个重复文件")
         need_pw = sum(
@@ -1837,10 +3442,50 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
 
     open_out_btn.configure(command=open_output_folder)
 
+    def persist_prefs() -> None:
+        out = get_selected_out_dir()
+        save_prefs(
+            {
+                "preset": preset_key_var.get(),
+                "mode": mode_var.get(),
+                "quality": int(quality_var.get() or 72),
+                "dpi": int(dpi_var.get() or 150),
+                "grayscale": bool(gray_var.get()),
+                "remove_metadata": bool(meta_var.get()),
+                "security": security_var.get(),
+                "target_enable": bool(target_enable_var.get()),
+                "target_mb": target_mb_var.get(),
+                "overwrite": bool(overwrite_var.get()),
+                "backup": bool(backup_var.get()),
+                "remove_blank": bool(remove_blank_var.get()),
+                "rotate": rotate_var.get(),
+                "header_enable": bool(header_enable_var.get()),
+                "header": header_var.get(),
+                "footer": footer_var.get(),
+                "page_num_style": page_num_style_var.get(),
+                "split_every": split_every_var.get(),
+                "out_dir": str(out) if out else "",
+            }
+        )
+
     def set_busy(flag: bool) -> None:
         busy.set(flag)
         state = tk.DISABLED if flag else tk.NORMAL
-        for btn in (add_file_btn, add_dir_btn, rm_btn, clear_btn, start_btn):
+        for btn in (
+            add_file_btn,
+            add_dir_btn,
+            rm_btn,
+            clear_btn,
+            start_btn,
+            preview_btn,
+            merge_btn,
+            split_btn,
+            split_manual_btn,
+            convert_btn,
+            images_pdf_btn,
+            office_pdf_btn,
+            tools_apply_btn,
+        ):
             btn.configure(state=state)
         if not flag and (last_output_dir or files):
             open_out_btn.configure(state=tk.NORMAL)
@@ -1945,21 +3590,69 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             messagebox.showerror(APP_NAME, "质量或 DPI 请输入有效整数。")
             return
 
+        page_from = None
+        page_to = None
+        try:
+            if page_from_var.get().strip():
+                page_from = max(1, int(page_from_var.get().strip()))
+            if page_to_var.get().strip():
+                page_to = max(1, int(page_to_var.get().strip()))
+        except Exception:
+            messagebox.showerror(APP_NAME, "页码范围请输入有效整数。")
+            return
+
+        target_mb = None
+        if target_enable_var.get():
+            try:
+                target_mb = float(target_mb_var.get().strip())
+                if target_mb <= 0:
+                    raise ValueError
+            except Exception:
+                messagebox.showerror(APP_NAME, "目标体积请输入大于 0 的数字（单位 MB）。")
+                return
+
+        try:
+            rotate_val = int(rotate_var.get() or 0)
+        except Exception:
+            rotate_val = 0
+
+        footer_text = _resolve_footer_template()
+        header_text = _resolve_header_text()
+        if header_text or footer_text:
+            log_line(
+                f"将写入页眉/页脚：页眉={header_text or '（无）'}；"
+                f"页脚={footer_text or '（无）'}"
+            )
+
         base_options = CompressOptions(
             quality=q_val,
             dpi=dpi_val,
             mode=mode,
             grayscale=bool(gray_var.get()) if mode != "security" else False,
             remove_metadata=bool(meta_var.get()),
+            page_from=page_from,
+            page_to=page_to,
             password=open_password_var.get(),  # 不 strip
             security=security,
             new_password=new_pw,
             allow_print=bool(allow_print_var.get()),
             allow_copy=bool(allow_copy_var.get()),
+            target_size_mb=target_mb,
+            overwrite=bool(overwrite_var.get()),
+            backup=bool(backup_var.get()),
+            remove_blank_pages=bool(remove_blank_var.get()),
+            rotate=rotate_val,
+            header_text=header_text,
+            footer_text=footer_text,
+            add_page_numbers=False,  # 已由 footer_text 表达
         )
         out_dir = get_selected_out_dir()  # 未填则为 None -> 默认源文件所在目录
         work_list = list(files)
         suffix = _default_suffix(base_options)
+        compress_fn = (
+            compress_pdf_to_target if base_options.target_size_mb else compress_pdf
+        )
+        persist_prefs()
 
         set_busy(True)
         prog.configure(value=0)
@@ -2108,21 +3801,12 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                             continue
                         file_pw = pw
 
-                    options = CompressOptions(
-                        quality=base_options.quality,
-                        dpi=base_options.dpi,
-                        mode=base_options.mode,
-                        grayscale=base_options.grayscale,
-                        remove_metadata=base_options.remove_metadata,
-                        password=file_pw or "",
-                        security=base_options.security,
-                        new_password=base_options.new_password,
-                        allow_print=base_options.allow_print,
-                        allow_copy=base_options.allow_copy,
-                    )
+                    # 必须完整复制 base_options：此前漏传 header/footer/rotate 等，
+                    # 会导致确认框显示有页眉页脚，实际输出却没有。
+                    options = replace(base_options, password=file_pw or "")
 
                     try:
-                        result = compress_pdf(pdf, out, options, progress=progress)
+                        result = compress_fn(pdf, out, options, progress=progress)
                         total_in += result.original_size
                         total_out += result.compressed_size
                         ok += 1
@@ -2135,6 +3819,11 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                                 f"(减小 {result.ratio * 100:.1f}%)\n"
                                 f"  输出: {result.output_path}"
                             )
+                            if result.message and result.message not in (
+                                "压缩成功",
+                                "安全处理完成",
+                            ):
+                                tip += f"\n  {result.message}"
                         if result.security_note:
                             tip += f"\n  安全: {result.security_note}"
                         worker_queue.put(("log", tip))
@@ -2150,7 +3839,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                             continue
                         options.password = pw
                         try:
-                            result = compress_pdf(pdf, out, options, progress=progress)
+                            result = compress_fn(pdf, out, options, progress=progress)
                             total_in += result.original_size
                             total_out += result.compressed_size
                             ok += 1
@@ -2186,11 +3875,569 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         root.after(40, poll_worker_queue)
         threading.Thread(target=worker, daemon=True).start()
 
+    def show_preview_compare() -> None:
+        if not files:
+            messagebox.showinfo(APP_NAME, "请先添加 PDF 文件。")
+            return
+        pdf = files[0]
+        try:
+            from PIL import ImageTk
+        except Exception:
+            messagebox.showerror(APP_NAME, "预览需要 Pillow 支持。")
+            return
+
+        dlg = tk.Toplevel(root)
+        dlg.title(f"预览对比 — {pdf.name}")
+        dlg.transient(root)
+        dlg.geometry("720x420")
+
+        left = ttk.LabelFrame(dlg, text="原文件第 1 页", padding=6)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=8, pady=8)
+        right = ttk.LabelFrame(dlg, text="试压后第 1 页", padding=6)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=8, pady=8)
+        status = ttk.Label(dlg, text="正在生成预览…")
+        status.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(0, 8))
+
+        photos: list[object] = []
+
+        def _show(img: Image.Image, parent) -> None:
+            tk_img = ImageTk.PhotoImage(img)
+            photos.append(tk_img)
+            lbl = tk.Label(parent, image=tk_img)
+            lbl.pack(expand=True)
+
+        def worker() -> None:
+            try:
+                before = render_page_preview(
+                    pdf, 0, open_password_var.get(), max_side=300
+                )
+                tmp_dir = Path(tempfile.mkdtemp(prefix="pdf_shrink_preview_"))
+                try:
+                    trial = tmp_dir / "trial.pdf"
+                    opts = CompressOptions(
+                        quality=max(1, min(95, int(quality_var.get()))),
+                        dpi=max(36, min(600, int(dpi_var.get()))),
+                        mode=mode_var.get() if mode_var.get() != "security" else "smart",
+                        grayscale=bool(gray_var.get()),
+                        remove_metadata=True,
+                        password=open_password_var.get(),
+                        security=SECURITY_REMOVE,
+                        page_from=1,
+                        page_to=1,
+                    )
+                    compress_pdf(pdf, trial, opts)
+                    after = render_page_preview(trial, 0, max_side=300)
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+                def ui() -> None:
+                    _show(before, left)
+                    _show(after, right)
+                    status.configure(
+                        text="左侧原图，右侧为按当前质量/DPI 试压第 1 页的效果（不会保存）。"
+                    )
+
+                root.after(0, ui)
+            except Exception as e:
+                root.after(
+                    0,
+                    lambda: (
+                        status.configure(text=f"预览失败: {e}"),
+                        messagebox.showerror(APP_NAME, f"预览失败: {e}", parent=dlg),
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def run_merge() -> None:
+        if len(files) < 1:
+            messagebox.showinfo(APP_NAME, "请先添加要合并的 PDF。")
+            return
+        out = filedialog.asksaveasfilename(
+            title="保存合并后的 PDF",
+            defaultextension=".pdf",
+            filetypes=[("PDF", "*.pdf")],
+            initialfile="merged.pdf",
+        )
+        if not out:
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                result = merge_pdfs(
+                    files,
+                    out,
+                    password=open_password_var.get(),
+                    progress=lambda r, m: worker_queue_put_progress(r, m),
+                )
+                root.after(
+                    0,
+                    lambda: (
+                        set_busy(False),
+                        log_line(f"合并完成 → {result}"),
+                        status_var.set(f"合并完成：{result}"),
+                        messagebox.showinfo(APP_NAME, f"已合并 {len(files)} 个文件。"),
+                    ),
+                )
+            except Exception as e:
+                root.after(
+                    0,
+                    lambda: (
+                        set_busy(False),
+                        log_line(f"合并失败 — {e}"),
+                        messagebox.showerror(APP_NAME, str(e)),
+                    ),
+                )
+
+        # 简单进度：直接线程跑（merge 自带 progress 回调到 UI 较复杂，这里用状态栏）
+        def worker_queue_put_progress(ratio: float, msg: str) -> None:
+            root.after(0, lambda: status_var.set(msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def run_split() -> None:
+        if not files:
+            messagebox.showinfo(APP_NAME, "请先添加要拆分的 PDF。")
+            return
+        selected = list(listbox.curselection())
+        pdf = files[selected[0]] if selected else files[0]
+        try:
+            n = max(1, int(split_every_var.get().strip()))
+        except Exception:
+            messagebox.showerror(APP_NAME, "每份页数请输入正整数。")
+            return
+        out_dir = get_selected_out_dir() or pdf.parent
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                outs = split_pdf(
+                    pdf,
+                    out_dir,
+                    password=open_password_var.get(),
+                    pages_per_file=n,
+                    progress=lambda r, m: root.after(0, lambda: status_var.set(m)),
+                )
+                root.after(
+                    0,
+                    lambda: (
+                        set_busy(False),
+                        log_line(f"拆分完成：{len(outs)} 个文件 → {out_dir}"),
+                        status_var.set(f"拆分完成：{len(outs)} 个文件"),
+                        messagebox.showinfo(
+                            APP_NAME, f"已拆分为 {len(outs)} 个文件。\n目录：{out_dir}"
+                        ),
+                    ),
+                )
+            except Exception as e:
+                root.after(
+                    0,
+                    lambda: (
+                        set_busy(False),
+                        log_line(f"拆分失败 — {e}"),
+                        messagebox.showerror(APP_NAME, str(e)),
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def current_split_pdf() -> Optional[Path]:
+        if not files:
+            return None
+        selected = list(listbox.curselection())
+        return files[selected[0]] if selected else files[0]
+
+    def execute_split_parts(pdf: Path, parts: list[tuple[list[int], str]]) -> None:
+        out_dir = get_selected_out_dir() or pdf.parent
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                outs = split_pdf(
+                    pdf,
+                    out_dir,
+                    password=open_password_var.get(),
+                    parts=parts,
+                    progress=lambda r, m: root.after(0, lambda: status_var.set(m)),
+                )
+                root.after(
+                    0,
+                    lambda: (
+                        set_busy(False),
+                        log_line(f"拆分完成：{len(outs)} 个文件 → {out_dir}"),
+                        status_var.set(f"拆分完成：{len(outs)} 个文件"),
+                        messagebox.showinfo(
+                            APP_NAME,
+                            f"已拆分为 {len(outs)} 个文件。\n目录：{out_dir}",
+                        ),
+                    ),
+                )
+            except Exception as e:
+                root.after(
+                    0,
+                    lambda: (
+                        set_busy(False),
+                        log_line(f"拆分失败 — {e}"),
+                        messagebox.showerror(APP_NAME, str(e)),
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_manual_split_dialog() -> None:
+        pdf = current_split_pdf()
+        if pdf is None:
+            messagebox.showinfo(APP_NAME, "请先添加要拆分的 PDF。")
+            return
+        try:
+            doc = _open_doc(pdf, open_password_var.get())
+            try:
+                total = doc.page_count
+            finally:
+                doc.close()
+        except PasswordRequiredError as e:
+            messagebox.showerror(
+                APP_NAME,
+                f"{e}\n请先在「压缩与安全」页填写打开密码。",
+            )
+            return
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"无法打开 PDF：{e}")
+            return
+
+        dlg = tk.Toplevel(root)
+        dlg.title("手动拆分 PDF")
+        dlg.transient(root)
+        dlg.resizable(True, True)
+        dlg.minsize(560, 520)
+
+        ttk.Label(
+            dlg,
+            text=f"{pdf.name}\n共 {total} 页。请选择拆法并指定页码。",
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, padx=16, pady=(14, 8))
+
+        mode_var_dlg = tk.StringVar(value="ranges")
+        leftover_var = tk.BooleanVar(value=False)
+
+        mode_box = ttk.Frame(dlg)
+        mode_box.pack(fill=tk.X, padx=16)
+        ttk.Radiobutton(
+            mode_box, text="按范围各成一份", variable=mode_var_dlg, value="ranges"
+        ).pack(anchor=tk.W)
+        ttk.Radiobutton(
+            mode_box, text="在指定页之后切开", variable=mode_var_dlg, value="after"
+        ).pack(anchor=tk.W)
+        ttk.Radiobutton(
+            mode_box, text="抽取若干页到一个文件", variable=mode_var_dlg, value="extract"
+        ).pack(anchor=tk.W)
+
+        body = ttk.Frame(dlg)
+        body.pack(fill=tk.BOTH, expand=True, padx=16, pady=(8, 0))
+
+        ranges_frame = ttk.Frame(body)
+        ttk.Label(
+            ranges_frame,
+            text="每行一份。页码后可写文件名。例：\n1-8 封面\n9-20 证据\n21-  附件（「21-」表示到末页）",
+            foreground="#555555",
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+        ranges_text = tk.Text(ranges_frame, height=7, wrap=tk.WORD)
+        ranges_text.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+        if total >= 2:
+            mid = max(1, total // 2)
+            ranges_text.insert("1.0", f"1-{mid}\n{mid + 1}-\n")
+
+        after_frame = ttk.Frame(body)
+        ttk.Label(
+            after_frame,
+            text="在这些页的后面切开（逗号分隔）。例如 8, 15 会得到：1-8、9-15、16-末页。",
+            foreground="#555555",
+            wraplength=500,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+        after_var = tk.StringVar(value="")
+        ttk.Entry(after_frame, textvariable=after_var).pack(fill=tk.X, pady=(6, 0))
+
+        extract_frame = ttk.Frame(body)
+        ttk.Label(
+            extract_frame,
+            text="要抽出的页，可跳页、可乱序。例如：1-3, 7, 10-12",
+            foreground="#555555",
+            wraplength=500,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+        extract_var = tk.StringVar(value="")
+        ttk.Entry(extract_frame, textvariable=extract_var).pack(fill=tk.X, pady=(6, 0))
+        extract_name_row = ttk.Frame(extract_frame)
+        extract_name_row.pack(fill=tk.X, pady=(8, 0))
+        ttk.Label(extract_name_row, text="输出文件名（可选）:").pack(side=tk.LEFT)
+        extract_name_var = tk.StringVar(value="摘录")
+        ttk.Entry(extract_name_row, textvariable=extract_name_var, width=18).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+
+        leftover_chk = ttk.Checkbutton(
+            dlg, text="未指定的页另存为「剩余」", variable=leftover_var
+        )
+        leftover_chk.pack(anchor=tk.W, padx=16, pady=(8, 0))
+
+        ttk.Label(dlg, text="拆分预览").pack(anchor=tk.W, padx=16, pady=(10, 0))
+        preview = tk.Listbox(dlg, height=7)
+        preview.pack(fill=tk.BOTH, expand=True, padx=16, pady=(4, 0))
+        warn_var = tk.StringVar(value="")
+        ttk.Label(dlg, textvariable=warn_var, foreground="#a15c00", wraplength=500).pack(
+            anchor=tk.W, padx=16, pady=(4, 0)
+        )
+
+        frames = {
+            "ranges": ranges_frame,
+            "after": after_frame,
+            "extract": extract_frame,
+        }
+
+        def current_parts() -> list[tuple[list[int], str]]:
+            mode = mode_var_dlg.get()
+            if mode == "ranges":
+                parts = parse_named_split_spec(ranges_text.get("1.0", "end"), total)
+            elif mode == "after":
+                parts = parse_split_after(after_var.get(), total)
+            else:
+                pages = parse_pages_expr(extract_var.get(), total)
+                if not pages:
+                    raise ValueError("请填写要抽取的页码")
+                parts = [(pages, extract_name_var.get().strip() or "摘录")]
+            if leftover_var.get() and mode != "after":
+                parts = add_leftover_split_part(parts, total)
+            return parts
+
+        def refresh_preview(_event=None) -> None:
+            preview.delete(0, tk.END)
+            warn_var.set("")
+            try:
+                parts = current_parts()
+            except Exception as e:
+                preview.insert(tk.END, f"无法预览：{e}")
+                return
+            covered: set[int] = set()
+            overlap = False
+            for i, (pages, name) in enumerate(parts, 1):
+                if any(p in covered for p in pages):
+                    overlap = True
+                covered.update(pages)
+                label = name or f"第 {i} 份"
+                preview.insert(
+                    tk.END,
+                    f"{i}. {label}　{describe_pages(pages)}　（{len(pages)} 页）",
+                )
+            missing = [p for p in range(1, total + 1) if p not in covered]
+            notes = []
+            if missing and mode_var_dlg.get() != "extract":
+                notes.append(f"未覆盖：{describe_pages(missing)}")
+            elif missing:
+                notes.append(f"未抽取：{describe_pages(missing)}")
+            if overlap:
+                notes.append("有页面出现在多份中（将分别写入各文件）")
+            warn_var.set("；".join(notes))
+
+        def show_mode() -> None:
+            for frame in frames.values():
+                frame.pack_forget()
+            frames[mode_var_dlg.get()].pack(fill=tk.BOTH, expand=True)
+            leftover_chk.configure(
+                state=tk.DISABLED if mode_var_dlg.get() == "after" else tk.NORMAL
+            )
+            if mode_var_dlg.get() == "after":
+                leftover_var.set(False)
+            refresh_preview()
+
+        for rb in mode_box.winfo_children():
+            rb.configure(command=show_mode)
+
+        ranges_text.bind("<KeyRelease>", refresh_preview)
+        after_var.trace_add("write", lambda *_a: refresh_preview())
+        extract_var.trace_add("write", lambda *_a: refresh_preview())
+        extract_name_var.trace_add("write", lambda *_a: refresh_preview())
+        leftover_var.trace_add("write", lambda *_a: refresh_preview())
+
+        btn_row = ttk.Frame(dlg)
+        btn_row.pack(fill=tk.X, padx=16, pady=(10, 14))
+
+        def do_split() -> None:
+            try:
+                parts = current_parts()
+            except Exception as e:
+                messagebox.showerror(APP_NAME, str(e), parent=dlg)
+                return
+            dlg.destroy()
+            execute_split_parts(pdf, parts)
+
+        ttk.Button(btn_row, text="取消", command=dlg.destroy).pack(side=tk.LEFT)
+        ttk.Button(btn_row, text="开始拆分", command=do_split).pack(side=tk.RIGHT)
+
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        show_mode()
+        dlg.update_idletasks()
+        try:
+            x = root.winfo_rootx() + (root.winfo_width() - dlg.winfo_width()) // 2
+            y = root.winfo_rooty() + (root.winfo_height() - dlg.winfo_height()) // 3
+            dlg.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+        dlg.grab_set()
+        dlg.focus_set()
+
+    def add_convert_files() -> None:
+        paths = filedialog.askopenfilenames(
+            title="选择图片或 Word 文档",
+            filetypes=[
+                ("图片与文档", "*.jpg *.jpeg *.png *.webp *.tif *.tiff *.bmp *.gif *.doc *.docx *.odt *.rtf"),
+                ("图片", "*.jpg *.jpeg *.png *.webp *.tif *.tiff *.bmp *.gif"),
+                ("Word/ODT", "*.doc *.docx *.odt *.rtf"),
+                ("所有文件", "*.*"),
+            ],
+        )
+        if paths:
+            add_paths(paths, source="添加")
+
+    def run_images_to_pdf() -> None:
+        imgs = [p for p in convert_files if p.suffix.lower() in IMAGE_EXTENSIONS]
+        if not imgs:
+            messagebox.showinfo(APP_NAME, "转换列表中没有图片。")
+            return
+        out = filedialog.asksaveasfilename(
+            title="保存图片合并 PDF",
+            defaultextension=".pdf",
+            filetypes=[("PDF", "*.pdf")],
+            initialfile="images.pdf",
+        )
+        if not out:
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                result = images_to_pdf(
+                    imgs, out, progress=lambda r, m: root.after(0, lambda: status_var.set(m))
+                )
+                # 转完后加入待压缩列表，方便继续压
+                root.after(
+                    0,
+                    lambda: (
+                        set_busy(False),
+                        add_paths([result], source="转换加入"),
+                        log_line(f"图片转 PDF 完成 → {result}"),
+                        messagebox.showinfo(APP_NAME, f"已生成：{result}"),
+                    ),
+                )
+            except Exception as e:
+                root.after(
+                    0,
+                    lambda: (
+                        set_busy(False),
+                        messagebox.showerror(APP_NAME, str(e)),
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def run_office_to_pdf() -> None:
+        docs = [p for p in convert_files if p.suffix.lower() in OFFICE_EXTENSIONS]
+        if not docs:
+            messagebox.showinfo(APP_NAME, "转换列表中没有 Word/ODT/RTF 文件。")
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            ok_paths: list[Path] = []
+            errors: list[str] = []
+            for doc in docs:
+                try:
+                    out_dir = get_selected_out_dir() or doc.parent
+                    out = out_dir / f"{doc.stem}.pdf"
+                    root.after(0, lambda d=doc: status_var.set(f"转换 {d.name}…"))
+                    result = office_to_pdf(doc, out)
+                    ok_paths.append(result)
+                except Exception as e:
+                    errors.append(f"{doc.name}: {e}")
+            def done() -> None:
+                set_busy(False)
+                if ok_paths:
+                    add_paths(ok_paths, source="转换加入")
+                    log_line(f"Word 转 PDF 完成 {len(ok_paths)} 个")
+                msg = f"成功 {len(ok_paths)} 个。"
+                if errors:
+                    msg += "\n失败：\n" + "\n".join(errors[:5])
+                messagebox.showinfo(APP_NAME, msg)
+
+            root.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def apply_page_tools_only() -> None:
+        """只做页面整理/页码，不压缩画质。"""
+        has_rotate = False
+        try:
+            has_rotate = int(rotate_var.get() or 0) != 0
+        except Exception:
+            has_rotate = False
+        footer_text = _resolve_footer_template()
+        header_text = _resolve_header_text()
+        if not (
+            remove_blank_var.get()
+            or has_rotate
+            or bool(footer_text.strip())
+            or bool(header_text.strip())
+        ):
+            messagebox.showinfo(
+                APP_NAME,
+                "请先选择要做的处理：\n"
+                "· 去掉空白页\n"
+                "· 整本旋转\n"
+                "· 在「页码样式」里选一种页码（不要留在「不添加页码」）\n"
+                "· 勾选「添加页眉」或点常用页眉",
+            )
+            return
+        if not files:
+            messagebox.showinfo(APP_NAME, "请先在上方列表添加 PDF 文件。")
+            return
+        tips = []
+        if header_text.strip():
+            tips.append(f"页眉：{header_text}")
+        if footer_text.strip():
+            tips.append(f"页脚：{footer_text}")
+        if remove_blank_var.get():
+            tips.append("去除空白页")
+        if has_rotate:
+            tips.append(f"旋转 {rotate_var.get()}°")
+        tips.append("输出文件名带 _paged.pdf（不会改原文件，除非勾选了覆盖）")
+        if not messagebox.askokcancel(
+            APP_NAME,
+            "即将处理列表中的 PDF：\n\n"
+            + "\n".join(f"· {t}" for t in tips)
+            + "\n\n请在完成后打开带 _paged 的新文件查看。",
+        ):
+            return
+        mode_var.set("security")
+        log_line("页面工具：已切换为「不压缩画质」模式，开始处理…")
+        start_compress()
+
     start_btn.configure(command=start_compress)
+    preview_btn.configure(command=show_preview_compare)
+    merge_btn.configure(command=run_merge)
+    split_btn.configure(command=run_split)
+    split_manual_btn.configure(command=open_manual_split_dialog)
+    convert_btn.configure(command=add_convert_files)
+    images_pdf_btn.configure(command=run_images_to_pdf)
+    office_pdf_btn.configure(command=run_office_to_pdf)
+    tools_apply_btn.configure(command=apply_page_tools_only)
     root.bind("<Command-Return>", lambda _e: start_compress())
     root.bind("<Control-Return>", lambda _e: start_compress())
+    root.protocol("WM_DELETE_WINDOW", lambda: (persist_prefs(), root.destroy()))
 
     refresh_list()
+    refresh_convert_list()
 
     # 启用拖放
     dnd_ok = False
@@ -2269,12 +4516,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(raw_argv)
 
-    # 打包版无控制台窗口时（如直接把文件拖到 .exe 图标上），在图形界面中打开这些文件
+    # 打包版无控制台窗口时（如直接把文件拖到 .exe / .app 图标上），在图形界面中打开
     if getattr(sys, "frozen", False) and sys.stdout is None:
         return run_gui(initial_files=args.inputs or None)
 
+    special_cli = bool(
+        args.merge
+        or args.split_every
+        or args.split_ranges
+        or args.split_after
+        or args.split_extract
+        or args.images_to_pdf
+        or args.office_to_pdf
+    )
     if args.gui or not args.inputs:
         return run_gui(initial_files=args.inputs or None)
+
+    # 右键「打开方式」传入图片/Word 且未指定 CLI 专用参数时，走图形界面
+    if not special_cli:
+        pdfs = collect_pdfs(args.inputs, recursive=args.recursive)
+        images, office = collect_convertible(args.inputs, recursive=args.recursive)
+        if not pdfs and (images or office):
+            return run_gui(initial_files=args.inputs or None)
+
     return run_cli(args)
 
 
