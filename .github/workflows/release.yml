@@ -201,13 +201,12 @@ jobs:
             --exclude-module PIL.ImageQt \
             pdf_shrink.py
 
-          # 再剥一层符号，减小体积（签名前执行）
+          # 仅剥离动态库符号；切勿 strip 主可执行文件（会破坏 PyInstaller PKG）
           APP="dist/PDF卷王.app"
-          find "$APP" -type f \( -name "*.so" -o -name "*.dylib" -o -name "PDF卷王" \) -print0 \
+          find "$APP" -type f \( -name "*.so" -o -name "*.dylib" \) -print0 \
             | while IFS= read -r -d '' f; do
                 strip -x "$f" 2>/dev/null || true
               done
-          # 去掉常见无用 locale / 测试残留
           find "$APP" -type d \( -name "tests" -o -name "test" -o -name "__pycache__" \) -prune -exec rm -rf {} + 2>/dev/null || true
 
       - name: Configure Info.plist, sign .app, package .dmg, and verify
