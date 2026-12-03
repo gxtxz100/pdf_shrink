@@ -47,11 +47,11 @@ VSVersionInfo(
           '080404B0',
           [
             StringStruct('CompanyName', '{pdf_shrink.APP_AUTHOR} / {pdf_shrink.APP_EDITION}'),
-            StringStruct('FileDescription', '{pdf_shrink.APP_NAME} — 轻量 PDF 压缩工具（{pdf_shrink.APP_EDITION}）'),
+            StringStruct('FileDescription', '{pdf_shrink.APP_NAME}（{pdf_shrink.APP_EDITION}）'),
             StringStruct('FileVersion', '{v_str}'),
-            StringStruct('InternalName', 'PDF-Shrink'),
+            StringStruct('InternalName', '{pdf_shrink.APP_BUNDLE_NAME}'),
             StringStruct('LegalCopyright', '{pdf_shrink.APP_COPYRIGHT}'),
-            StringStruct('OriginalFilename', 'PDF-Shrink-Windows-x64.exe'),
+            StringStruct('OriginalFilename', '{pdf_shrink.APP_BUNDLE_NAME}-Windows-x64.exe'),
             StringStruct('ProductName', '{pdf_shrink.APP_NAME}'),
             StringStruct('ProductVersion', '{pdf_shrink.APP_VERSION}'),
           ]

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.6.0)"
+        description: "Release tag (e.g. v1.9.0)"
         required: false
-        default: "v1.6.0"
+        default: "v1.9.0"
 
 permissions:
   contents: write
@@ -55,7 +55,7 @@ jobs:
             --clean `
             --onefile `
             --windowed `
-            --name "PDF-Shrink-Windows-x64" `
+            --name "PDF卷王-Windows-x64" `
             --icon "assets/icon.ico" `
             --add-data "assets/icon_app.png;assets" `
             --version-file "assets/win_version_info.txt" `
@@ -70,14 +70,14 @@ jobs:
       - name: Verify executable exists
         shell: pwsh
         run: |
-          $exe = Get-Item "dist/PDF-Shrink-Windows-x64.exe"
+          $exe = Get-Item "dist/PDF卷王-Windows-x64.exe"
           Write-Host "Built $($exe.Name): $([math]::Round($exe.Length / 1MB, 2)) MB"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PDF-Shrink-Windows-x64
-          path: dist/PDF-Shrink-Windows-x64.exe
+          name: PDF卷王-Windows-x64
+          path: dist/PDF卷王-Windows-x64.exe
 
   build-macos:
     name: Build macOS (${{ matrix.label }})
@@ -89,12 +89,12 @@ jobs:
             os: macos-15
             arch: arm64
             min_macos: "11.0"
-            dmg_name: PDF-Shrink-macOS-AppleSilicon-arm64.dmg
+            dmg_name: PDF卷王-macOS-AppleSilicon-arm64.dmg
           - label: Intel (x86_64)
             os: macos-15-intel
             arch: x86_64
             min_macos: "10.15"
-            dmg_name: PDF-Shrink-macOS-Intel-x86_64.dmg
+            dmg_name: PDF卷王-macOS-Intel-x86_64.dmg
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -153,7 +153,7 @@ jobs:
             --clean \
             --onedir \
             --windowed \
-            --name "PDF Shrink" \
+            --name "PDF卷王" \
             --icon "assets/icon.icns" \
             --add-data "assets/icon_app.png:assets" \
             --target-arch "${{ matrix.arch }}" \
@@ -176,12 +176,15 @@ jobs:
           set -euo pipefail
           source .venv/bin/activate
 
-          APP="dist/PDF Shrink.app"
+          APP="dist/PDF卷王.app"
           PLIST="$APP/Contents/Info.plist"
           APP_VER=$(python -c "import pdf_shrink; print(pdf_shrink.APP_VERSION)")
+          APP_NAME=$(python -c "import pdf_shrink; print(pdf_shrink.APP_NAME)")
+          APP_BUNDLE_NAME=$(python -c "import pdf_shrink; print(pdf_shrink.APP_BUNDLE_NAME)")
           APP_COPYRIGHT=$(python -c "import pdf_shrink; print(pdf_shrink.APP_COPYRIGHT)")
           MIN_MACOS="${{ matrix.min_macos }}"
 
+          python -c "import plistlib; from pathlib import Path; p=Path(r'''$PLIST'''); pl=plistlib.loads(p.read_bytes()); pl['CFBundleName']=r'''$APP_BUNDLE_NAME'''; pl['CFBundleDisplayName']=r'''$APP_NAME'''; p.write_bytes(plistlib.dumps(pl))"
           /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VER" "$PLIST" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VER" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $APP_VER" "$PLIST" 2>/dev/null || \
@@ -223,7 +226,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions:0 string docx" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions:1 string doc" "$PLIST" 2>/dev/null || true
 
-          chmod +x "$APP/Contents/MacOS/PDF Shrink"
+          chmod +x "$APP/Contents/MacOS/PDF卷王"
 
           echo "=== Code sign inside-out ==="
           SIGN_IDENTITY="-"
@@ -293,7 +296,7 @@ jobs:
           fi
 
           # 3. 签名主可执行文件与外层 .app 包
-          sign_item "$APP/Contents/MacOS/PDF Shrink"
+          sign_item "$APP/Contents/MacOS/PDF卷王"
           sign_item "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
 
@@ -303,41 +306,41 @@ jobs:
           rm -rf "$STAGE" "$DMG_PATH"
           mkdir -p "$STAGE"
 
-          ditto "$APP" "$STAGE/PDF Shrink.app"
+          ditto "$APP" "$STAGE/PDF卷王.app"
           ln -s /Applications "$STAGE/Applications"
 
           if [[ "$USE_DEVELOPER_ID" -eq 1 && -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
             cat > "$STAGE/使用说明.txt" <<EOF
-          PDF Shrink v${APP_VER}（广西瀛桂律师事务所专用版）— macOS 安装说明
+          PDF卷王 · 文书减容 v${APP_VER}（广西瀛桂律师事务所专用版）— macOS 安装说明
           ${APP_COPYRIGHT}
           ================================================================
 
           【安装方式】
-          将「PDF Shrink.app」拖入旁边的「Applications（应用程序）」文件夹即可双击使用。
+          将「PDF卷王.app」拖入旁边的「Applications（应用程序）」文件夹即可双击使用。
           本安装包已通过 Apple Developer ID 正式签名与公证。
 
           【重要提示：如需转发给同事或存入百度网盘同步空间】
-          请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF Shrink.app」放进
+          请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF卷王.app」放进
           百度网盘同步空间、微信文件夹或 Windows 电脑中转（网盘/Windows 会丢失 macOS 应用
           内部的符号链接与可执行权限，导致应用损坏无法打开）。
           EOF
           else
             cat > "$STAGE/首次打开说明.txt" <<EOF
-          PDF Shrink v${APP_VER}（广西瀛桂律师事务所专用版）— macOS 安装与首次打开说明
+          PDF卷王 · 文书减容 v${APP_VER}（广西瀛桂律师事务所专用版）— macOS 安装与首次打开说明
           ${APP_COPYRIGHT}
           ================================================================
 
           【安装方式】
-          将「PDF Shrink.app」拖入旁边的「Applications（应用程序）」文件夹即可完成安装。
+          将「PDF卷王.app」拖入旁边的「Applications（应用程序）」文件夹即可完成安装。
 
           【重要提示：如需转发给同事或存入百度网盘同步空间】
-          请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF Shrink.app」放进
+          请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF卷王.app」放进
           百度网盘同步空间、微信文件夹或 Windows 电脑中转（网盘/Windows 会丢失 macOS 应用
           内部的符号链接与可执行权限，导致应用彻底损坏无法打开）。
 
           【首次打开提示处理（适用于 macOS 15 Sequoia / macOS 26 及以上）】
           如未经过 Apple 在线公证，首次双击可能弹出：
-          “Apple 无法验证‘PDF Shrink’不包含可能损害你 Mac 或危及隐私的恶意软件”
+          “Apple 无法验证‘PDF卷王’不包含可能损害你 Mac 或危及隐私的恶意软件”
           （注意：macOS 15 起苹果已移除“右键 → 打开”绕过方式）
 
           请按以下步骤操作（仅首次需要，之后永久直接双击打开）：
@@ -347,13 +350,13 @@ jobs:
             4. 输入开机密码或验证指纹即可打开。
 
           【备选：终端一行命令放行】
-            xattr -dr com.apple.quarantine "/Applications/PDF Shrink.app"
+            xattr -dr com.apple.quarantine "/Applications/PDF卷王.app"
           EOF
           fi
 
           for attempt in 1 2 3; do
             if hdiutil create \
-              -volname "PDF Shrink" \
+              -volname "PDF卷王" \
               -srcfolder "$STAGE" \
               -ov \
               -fs HFS+ \
@@ -409,8 +412,8 @@ jobs:
           mkdir -p "$MOUNT_DIR"
           hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" "$DMG_PATH"
 
-          MOUNTED_APP="$MOUNT_DIR/PDF Shrink.app"
-          test -x "$MOUNTED_APP/Contents/MacOS/PDF Shrink"
+          MOUNTED_APP="$MOUNT_DIR/PDF卷王.app"
+          test -x "$MOUNTED_APP/Contents/MacOS/PDF卷王"
           SYMLINK_COUNT=$(find "$MOUNTED_APP" -type l | wc -l | tr -d ' ')
           echo "Symlinks preserved in mounted DMG: $SYMLINK_COUNT"
           test "$SYMLINK_COUNT" -gt 0
@@ -437,7 +440,7 @@ jobs:
           print(f"Verified {checked} Mach-O binaries match arch={expected}")
           ' "$MOUNTED_APP" "${{ matrix.arch }}"
 
-          "$MOUNTED_APP/Contents/MacOS/PDF Shrink" --version
+          "$MOUNTED_APP/Contents/MacOS/PDF卷王" --version
 
           python -c '
           import io, pathlib, subprocess, tempfile
@@ -456,7 +459,7 @@ jobs:
           doc.save(src)
           doc.close()
 
-          exe = "/tmp/verify_dmg/PDF Shrink.app/Contents/MacOS/PDF Shrink"
+          exe = "/tmp/verify_dmg/PDF卷王.app/Contents/MacOS/PDF卷王"
           subprocess.run([exe, str(src), "-o", str(out), "-p", "high"], check=True)
           assert out.is_file() and out.stat().st_size < src.stat().st_size
           print("DMG end-to-end compression OK:", src.stat().st_size, "->", out.stat().st_size)
@@ -490,7 +493,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="${{ github.event.inputs.tag || 'v1.3.1' }}"
+            TAG="${{ github.event.inputs.tag || 'v1.9.0' }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -498,36 +501,37 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
-          name: "PDF Shrink ${{ steps.tag.outputs.tag }}（广西瀛桂律师事务所专用版）"
+          name: "PDF卷王 · 文书减容 ${{ steps.tag.outputs.tag }}（广西瀛桂律师事务所专用版）"
           body: |
-            ## PDF Shrink ${{ steps.tag.outputs.tag }} — 广西瀛桂律师事务所专用版
+            ## PDF卷王 · 文书减容 ${{ steps.tag.outputs.tag }} — 广西瀛桂律师事务所专用版
 
-            轻量、高清晰度 PDF 全能桌面工具，开箱即用，支持拖入 PDF、图片、Word 文档或文件夹，未指定输出目录时默认输出到源文件所在目录。
+            轻量、高清晰度 PDF 全能桌面工具，开箱即用，支持拖入 PDF、图片、Word/Excel/PPT 或文件夹；未指定输出目录时默认输出到源文件所在目录。
 
             > **版权声明**：Copyright © 2026 唐学智 版权所有（保留所有权利）。
 
-            ### 本版本主要亮点（v1.6）
+            ### 本版本主要亮点（v1.9.0）
 
-            - **统一待处理列表**：PDF / 图片 / Word 同列表管理（带类型标记），拖入后可选择接下来要做什么
-            - **页签跟随主按钮**：压缩、合并、整理、转换各有对应主操作，底部「将执行：…」提示更清晰
-            - **律师向工作流**：加密 PDF 默认倾向保留密码；扫描件粗判与一键整页重绘；诉讼卷宗/证据分册/申请执行拆分命名模板；最近案件目录；完成后打开结果位置
-            - **六档预设**：新增「不压缩」档，适合只改密码 / 加页码 / 整理页面
-            - **整理与页码**：去空白页、旋转、自定义页眉页脚与中文页码；压缩页可勾选是否同时应用
-            - **合并与格式转换**：多 PDF 按序合并（支持拖拽排序）、图片合成 PDF、Word 转 PDF（需本机 LibreOffice 或 Word）
+            - **精准脱敏**：额外词整词命中，不再因单字「法 / 唐 / 桂」误伤全文；长句只涂关键词精框
+            - **翻拍件涂黑可靠**：扫描件与带旋转的手机照片 PDF，按画面坐标烧黑，避免「提示已涂黑但字还在」
+            - **脱敏预览对齐正式处理**：预览命中与正式涂黑同一套规则；扫描件预览可临时 OCR
+            - **骑缝条 / 水印**：修复旋转页落笔坐标，右侧骑缝条可见
+            - **OCR 更稳**：页眉/姓名区多轮识别；脱敏前自动识别扫描页；先 OCR 再压缩保清晰
+            - **页面框修复**：CropBox 越界自动修正，减少 OCR/脱敏中断
+            - **办案体验**：习惯记忆与安全默认、自适应布局、覆盖备份 / 仅选中 / 加密校验等加固
 
             ### 下载对应版本
 
             | 系统 / 芯片 | 下载文件 | 安装与使用方式 |
             |------------|----------|----------|
-            | **Windows (64位)** | `PDF-Shrink-Windows-x64.exe` | 下载后直接双击运行 |
-            | **macOS Apple 芯片（M1/M2/M3/M4）** | `PDF-Shrink-macOS-AppleSilicon-arm64.dmg` | 双击 `.dmg`，将 `PDF Shrink.app` 拖入「应用程序」 |
-            | **macOS Intel 芯片** | `PDF-Shrink-macOS-Intel-x86_64.dmg` | 双击 `.dmg`，将 `PDF Shrink.app` 拖入「应用程序」 |
+            | **Windows (64位)** | `PDF卷王-Windows-x64.exe` | 下载后直接双击运行 |
+            | **macOS Apple 芯片（M1/M2/M3/M4）** | `PDF卷王-macOS-AppleSilicon-arm64.dmg` | 双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」 |
+            | **macOS Intel 芯片** | `PDF卷王-macOS-Intel-x86_64.dmg` | 双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」 |
 
             ### macOS 重要使用说明
 
-            1. **已通过 Apple 官方签名与公证**：直接双击 `.dmg`，将 `PDF Shrink.app` 拖入「应用程序」即可双击运行，无需额外放行设置。
-            2. **转发或存入网盘请直接传 `.dmg` 单文件**：切勿把安装好的 `PDF Shrink.app` 放进百度网盘同步空间、微信文件夹或经 Windows 中转，否则会丢失 macOS 应用内部的符号链接和可执行权限，导致应用损坏无法打开。
+            1. **已通过 Apple 官方签名与公证**：直接双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」即可双击运行，无需额外放行设置。
+            2. **转发或存入网盘请直接传 `.dmg` 单文件**：切勿把安装好的 `PDF卷王.app` 放进百度网盘同步空间、微信文件夹或经 Windows 中转，否则会丢失 macOS 应用内部的符号链接和可执行权限，导致应用损坏无法打开。
           files: |
-            release-files/PDF-Shrink-Windows-x64.exe
-            release-files/PDF-Shrink-macOS-AppleSilicon-arm64.dmg
-            release-files/PDF-Shrink-macOS-Intel-x86_64.dmg
+            release-files/PDF卷王-Windows-x64.exe
+            release-files/PDF卷王-macOS-AppleSilicon-arm64.dmg
+            release-files/PDF卷王-macOS-Intel-x86_64.dmg

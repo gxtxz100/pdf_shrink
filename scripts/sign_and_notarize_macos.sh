@@ -6,8 +6,8 @@
 #
 # 示例：
 #   ./scripts/sign_and_notarize_macos.sh \
-#     /tmp/PDF-Shrink-macOS-AppleSilicon-arm64.dmg \
-#     dist/PDF-Shrink-macOS-AppleSilicon-arm64.dmg \
+#     /tmp/PDF卷王-macOS-AppleSilicon-arm64.dmg \
+#     dist/PDF卷王-macOS-AppleSilicon-arm64.dmg \
 #     pdf-shrink-notary
 
 set -euo pipefail
@@ -56,19 +56,19 @@ if [[ "$INPUT_PATH" == *.dmg ]]; then
     echo "错误：输入 DMG 中未找到 .app 文件：$INPUT_PATH" >&2
     exit 1
   fi
-  ditto "$SRC_APP" "$STAGE/PDF Shrink.app"
+  ditto "$SRC_APP" "$STAGE/PDF卷王.app"
   hdiutil detach "$IN_MOUNT" >/dev/null
   IN_MOUNT=""
 elif [[ -d "$INPUT_PATH" && "$INPUT_PATH" == *.app ]]; then
-  ditto "$INPUT_PATH" "$STAGE/PDF Shrink.app"
+  ditto "$INPUT_PATH" "$STAGE/PDF卷王.app"
 else
   echo "错误：不支持的输入路径：$INPUT_PATH（请传入 .app 或 .dmg）" >&2
   exit 1
 fi
 
-APP="$STAGE/PDF Shrink.app"
+APP="$STAGE/PDF卷王.app"
 xattr -cr "$APP"
-chmod +x "$APP/Contents/MacOS/PDF Shrink"
+chmod +x "$APP/Contents/MacOS/PDF卷王"
 
 sign_item() {
   codesign --force --timestamp --options runtime --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$1"
@@ -89,7 +89,7 @@ if [[ -d "$APP/Contents/Frameworks/Python.framework" ]]; then
   sign_item "$APP/Contents/Frameworks/Python.framework"
 fi
 
-sign_item "$APP/Contents/MacOS/PDF Shrink"
+sign_item "$APP/Contents/MacOS/PDF卷王"
 sign_item "$APP"
 
 codesign --verify --deep --strict --verbose=2 "$APP"
@@ -97,15 +97,15 @@ codesign --verify --deep --strict --verbose=2 "$APP"
 echo "=== 2. 打包 DMG ==="
 ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/使用说明.txt" <<'EOF'
-PDF Shrink（广西瀛桂律师事务所专用版）— macOS 安装说明
+PDF卷王 · 文书减容（广西瀛桂律师事务所专用版）— macOS 安装说明
 Copyright © 2026 唐学智 版权所有
 ================================================================
 
 【安装方式】
-将「PDF Shrink.app」拖入旁边的「Applications（应用程序）」文件夹即可使用。
+将「PDF卷王.app」拖入旁边的「Applications（应用程序）」文件夹即可使用。
 
 【重要提示：如需转发给同事或存入百度网盘同步空间】
-请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF Shrink.app」放进
+请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF卷王.app」放进
 百度网盘同步空间、微信文件夹或 Windows 电脑中转（网盘/Windows 会丢失 macOS 应用
 内部的符号链接与可执行权限，导致应用损坏无法打开）。
 EOF
@@ -113,7 +113,7 @@ EOF
 mkdir -p "$(dirname "$OUTPUT_DMG")"
 rm -f "$OUTPUT_DMG"
 hdiutil create \
-  -volname "PDF Shrink" \
+  -volname "PDF卷王" \
   -srcfolder "$STAGE" \
   -ov \
   -fs HFS+ \
@@ -142,11 +142,11 @@ echo "=== 6. 挂载验收 ==="
 VERIFY_MOUNT="$WORK_DIR/verify_mount"
 mkdir -p "$VERIFY_MOUNT"
 hdiutil attach -nobrowse -readonly -mountpoint "$VERIFY_MOUNT" "$OUTPUT_DMG" >/dev/null
-codesign --verify --deep --strict --verbose=2 "$VERIFY_MOUNT/PDF Shrink.app"
+codesign --verify --deep --strict --verbose=2 "$VERIFY_MOUNT/PDF卷王.app"
 if [[ -n "$NOTARY_PROFILE" ]]; then
-  spctl --assess --type execute --verbose=4 "$VERIFY_MOUNT/PDF Shrink.app"
+  spctl --assess --type execute --verbose=4 "$VERIFY_MOUNT/PDF卷王.app"
 fi
-"$VERIFY_MOUNT/PDF Shrink.app/Contents/MacOS/PDF Shrink" --version
+"$VERIFY_MOUNT/PDF卷王.app/Contents/MacOS/PDF卷王" --version
 hdiutil detach "$VERIFY_MOUNT" >/dev/null
 VERIFY_MOUNT=""
 
