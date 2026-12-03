@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.9.0)"
+        description: "Release tag (e.g. v2.1.1)"
         required: false
-        default: "v1.9.0"
+        default: "v2.1.1"
 
 permissions:
   contents: write
@@ -493,7 +493,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="${{ github.event.inputs.tag || 'v1.9.0' }}"
+            TAG="${{ github.event.inputs.tag || 'v2.1.1' }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -509,15 +509,13 @@ jobs:
 
             > **版权声明**：Copyright © 2026 唐学智 版权所有（保留所有权利）。
 
-            ### 本版本主要亮点（v1.9.0）
+            ### 本版本主要亮点（v2.1.1）
 
-            - **精准脱敏**：额外词整词命中，不再因单字「法 / 唐 / 桂」误伤全文；长句只涂关键词精框
-            - **翻拍件涂黑可靠**：扫描件与带旋转的手机照片 PDF，按画面坐标烧黑，避免「提示已涂黑但字还在」
-            - **脱敏预览对齐正式处理**：预览命中与正式涂黑同一套规则；扫描件预览可临时 OCR
-            - **骑缝条 / 水印**：修复旋转页落笔坐标，右侧骑缝条可见
-            - **OCR 更稳**：页眉/姓名区多轮识别；脱敏前自动识别扫描页；先 OCR 再压缩保清晰
-            - **页面框修复**：CropBox 越界自动修正，减少 OCR/脱敏中断
-            - **办案体验**：习惯记忆与安全默认、自适应布局、覆盖备份 / 仅选中 / 加密校验等加固
+            - **一键整理翻拍件**：裁纸边 → 纠偏 → 增强，带前后预览；输出后再 OCR/脱敏
+            - **安装 OCR 向导**：检测 Tesseract / chi_sim；macOS 可一键 brew 安装
+            - **手机传入收件夹**：各系统「文档」下的 `PDF卷王-手机传入`（Windows / macOS 路径与说明自动适配）
+            - **精准脱敏**（承继）：额外词整词命中；翻拍/旋转页烧黑可靠；预览与正式处理一致
+            - **骑缝 / 页面框**：旋转页骑缝可见；CropBox 越界自动修正
 
             ### 下载对应版本
 

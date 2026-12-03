@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import traceback
+import webbrowser
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -42,10 +43,14 @@ except ImportError:
     print("缺少依赖 Pillow，请先执行: pip install -r requirements.txt")
     sys.exit(1)
 
+# Pillow 9 用 Image.BILINEAR；10+ 用 Image.Resampling.BILINEAR
+_PIL_BILINEAR = getattr(getattr(Image, "Resampling", Image), "BILINEAR", Image.BILINEAR)
+_PIL_BICUBIC = getattr(getattr(Image, "Resampling", Image), "BICUBIC", Image.BICUBIC)
+
 
 APP_NAME = "PDF卷王 · 文书减容"
 APP_BUNDLE_NAME = "PDF卷王"
-APP_VERSION = "1.9.0"
+APP_VERSION = "2.1.1"
 APP_EDITION = "广西瀛桂律师事务所专用版"
 APP_AUTHOR = "唐学智"
 APP_COPYRIGHT = "Copyright © 2026 唐学智 版权所有"
@@ -3285,6 +3290,454 @@ def check_ocr_dependency(force: bool = False) -> tuple[bool, str]:
         return _OCR_READY_CACHE
     _OCR_READY_CACHE = (True, f"OCR 可用：{exe}（含 chi_sim）")
     return _OCR_READY_CACHE
+
+
+PHONE_INBOX_DIRNAME = "PDF卷王-手机传入"
+
+
+def _user_documents_dir() -> Path:
+    """
+    跨平台「文档」目录。
+    - Windows：优先系统「文档」已知文件夹（中文系统也是文档，不是写死 Documents）
+    - macOS/Linux：~/Documents，其次 ~/文档
+    """
+    if sys.platform.startswith("win"):
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            # CSIDL_PERSONAL = 5 → 当前用户「文档」
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0:
+                p = Path(buf.value)
+                if str(p).strip():
+                    return p
+        except Exception:
+            pass
+        for cand in (
+            Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Documents",
+            Path.home() / "Documents",
+            Path.home() / "文档",
+        ):
+            if cand.is_dir():
+                return cand
+        return Path(os.environ.get("USERPROFILE", str(Path.home())))
+    for cand in (Path.home() / "Documents", Path.home() / "文档"):
+        if cand.is_dir():
+            return cand
+    return Path.home()
+
+
+def phone_inbox_dir() -> Path:
+    """手机传入默认收件夹：各系统「文档」下的 PDF卷王-手机传入。"""
+    return _user_documents_dir() / PHONE_INBOX_DIRNAME
+
+
+def phone_inbox_howto_text(folder: Optional[Path] = None) -> str:
+    """按当前操作系统生成收件夹使用说明。"""
+    target = Path(folder) if folder else phone_inbox_dir()
+    if sys.platform.startswith("win"):
+        transfer = (
+            "推荐传法（Windows）：\n"
+            "1) 微信 / QQ 电脑版：手机发图到「文件传输助手」，另存到本文件夹\n"
+            "2) 数据线：手机设为文件传输，把相册照片复制到本文件夹\n"
+            "3) 附近共享 / 蓝牙 / 网盘（百度网盘、OneDrive 等）同步后拷入本文件夹\n"
+            "4) 同一局域网：用共享文件夹或手机「无线传文件」类 App 传到本机后再放入\n"
+        )
+        open_tip = "在资源管理器中打开本文件夹即可粘贴文件。"
+    elif sys.platform == "darwin":
+        transfer = (
+            "推荐传法（macOS）：\n"
+            "1) iPhone：隔空投送（AirDrop）到本机，文件常在「下载」；再拖入本文件夹\n"
+            "2) 微信 / QQ 电脑版：接收图片后另存到本文件夹\n"
+            "3) iCloud 云盘 / 照片：在访达中复制到本文件夹\n"
+            "4) Android：数据线、附近共享或网盘同步到本文件夹\n"
+        )
+        open_tip = "在访达中打开本文件夹即可拖入文件。"
+    else:
+        transfer = (
+            "推荐传法：\n"
+            "1) 微信 / QQ 电脑版另存图片到本文件夹\n"
+            "2) 数据线或网盘同步后拷入本文件夹\n"
+            "3) 局域网共享 / 蓝牙传输到本机后再放入\n"
+        )
+        open_tip = "用文件管理器打开本文件夹即可放入文件。"
+    return (
+        "【PDF卷王 · 手机传入收件夹】\n"
+        f"{APP_COPYRIGHT}\n\n"
+        f"本机路径：\n{target}\n\n"
+        "把手机拍的材料放到本文件夹，再在软件里点「从收件夹导入」。\n"
+        f"{open_tip}\n\n"
+        f"{transfer}\n"
+        "导入后建议先点「一键整理翻拍件」，再 OCR / 脱敏 / 送达导出。\n"
+    )
+
+
+def ensure_phone_inbox() -> Path:
+    """创建收件夹并写入/刷新简短使用说明（随系统区分传法）。"""
+    folder = phone_inbox_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    tip = folder / "使用说明.txt"
+    text = phone_inbox_howto_text(folder)
+    try:
+        # 路径或系统说明变更时覆盖，便于从 Mac 说明迁到 Windows
+        if (not tip.exists()) or tip.read_text(encoding="utf-8") != text:
+            tip.write_text(text, encoding="utf-8")
+    except Exception:
+        try:
+            tip.write_text(text, encoding="utf-8")
+        except Exception:
+            pass
+    return folder
+
+
+def list_phone_inbox_files(folder: Optional[Path] = None) -> list[Path]:
+    """列出收件夹中可导入的图片/PDF（跳过说明文件）。"""
+    root = Path(folder) if folder else phone_inbox_dir()
+    if not root.is_dir():
+        return []
+    out: list[Path] = []
+    for path in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if not path.is_file():
+            continue
+        if path.name.startswith(".") or path.name == "使用说明.txt":
+            continue
+        suf = path.suffix.lower()
+        if suf == ".pdf" or suf in IMAGE_EXTENSIONS:
+            out.append(path)
+    return out
+
+
+def ocr_install_plan() -> dict[str, object]:
+    """返回当前平台的 OCR 安装说明与可执行动作。"""
+    ok, tip = check_ocr_dependency(force=True)
+    brew = shutil.which("brew")
+    if sys.platform == "darwin":
+        cmd = "brew install tesseract tesseract-lang"
+        return {
+            "ok": ok,
+            "status": tip,
+            "title": "macOS：用 Homebrew 安装 Tesseract + 中文包",
+            "commands": [cmd],
+            "can_auto_install": bool(brew),
+            "auto_label": "一键 brew 安装",
+            "help_url": "https://formulae.brew.sh/formula/tesseract",
+            "notes": (
+                "若提示未找到 brew，请先安装 Homebrew：https://brew.sh\n"
+                "安装完成后点「重新检测」。"
+            ),
+        }
+    if sys.platform.startswith("win"):
+        return {
+            "ok": ok,
+            "status": tip,
+            "title": "Windows：安装 Tesseract-OCR（勾选中文简体）",
+            "commands": [
+                "下载安装包后运行，组件里勾选 Chinese - Simplified (chi_sim)",
+                "默认路径通常为 C:\\Program Files\\Tesseract-OCR\\",
+            ],
+            "can_auto_install": False,
+            "auto_label": "",
+            "help_url": "https://github.com/UB-Mannheim/tesseract/wiki",
+            "notes": (
+                "推荐 UB Mannheim 安装包。安装后若仍检测失败，可将安装目录加入 PATH，"
+                "或重启本软件后再点「重新检测」。"
+            ),
+        }
+    return {
+        "ok": ok,
+        "status": tip,
+        "title": "Linux：用包管理器安装 tesseract 与 chi_sim",
+        "commands": [
+            "sudo apt install tesseract-ocr tesseract-ocr-chi-sim",
+            "# 或：sudo dnf install tesseract tesseract-langpack-chi_sim",
+        ],
+        "can_auto_install": False,
+        "auto_label": "",
+        "help_url": "https://tesseract-ocr.github.io/tessdoc/Installation.html",
+        "notes": "安装完成后点「重新检测」。",
+    }
+
+
+def try_auto_install_tesseract(
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> tuple[bool, str]:
+    """尝试自动安装（目前仅 macOS + Homebrew）。"""
+    if sys.platform != "darwin":
+        return False, "当前系统请按界面说明手动安装。"
+    brew = shutil.which("brew")
+    if not brew:
+        return False, "未找到 Homebrew。请先安装：https://brew.sh"
+    if progress:
+        progress(0.1, "brew install tesseract…")
+    try:
+        proc = subprocess.run(
+            [brew, "install", "tesseract", "tesseract-lang"],
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "安装超时。请在「终端」手动执行：brew install tesseract tesseract-lang"
+    except Exception as exc:
+        return False, f"安装失败：{exc}"
+    log = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    if progress:
+        progress(0.9, "检测 OCR…")
+    ok, tip = check_ocr_dependency(force=True)
+    if ok:
+        return True, tip
+    detail = log[-800:] if log else tip
+    return False, f"安装命令已结束，但仍未就绪。\n{tip}\n\n{detail}"
+
+
+def _enhance_scan_image(img: Image.Image) -> Image.Image:
+    """翻拍件增强：自动对比度 + 轻度锐化提亮（保留印章色彩）。"""
+    out = img.convert("RGB")
+    out = ImageOps.autocontrast(out, cutoff=1)
+    out = ImageEnhance.Contrast(out).enhance(1.28)
+    out = ImageEnhance.Brightness(out).enhance(1.06)
+    out = ImageEnhance.Sharpness(out).enhance(1.4)
+    return out
+
+
+def _detect_paper_bbox_px(
+    img: Image.Image, *, thr: int = 145
+) -> Optional[tuple[int, int, int, int]]:
+    """在深色背景上找浅色纸张外接框（像素坐标）。"""
+    gray = img.convert("L")
+    w, h = gray.size
+    if w < 32 or h < 32:
+        return None
+    scale = max(1, max(w, h) // 900)
+    small = gray.resize((max(8, w // scale), max(8, h // scale)))
+    sw, sh = small.size
+    raw = small.tobytes()
+    rows = [
+        y
+        for y in range(sh)
+        if any(raw[y * sw + x] >= thr for x in range(0, sw, 2))
+    ]
+    if not rows:
+        return None
+    y0, y1 = rows[0], rows[-1]
+    cols = [
+        x
+        for x in range(sw)
+        if any(raw[y * sw + x] >= thr for y in range(y0, y1 + 1, 2))
+    ]
+    if not cols:
+        return None
+    x0, x1 = cols[0], cols[-1]
+    # 纸张占比过小/过大则认为不可靠
+    area = (x1 - x0 + 1) * (y1 - y0 + 1)
+    if area < sw * sh * 0.18 or area > sw * sh * 0.98:
+        return None
+    pad = max(2, int(min(sw, sh) * 0.012))
+    bx0 = max(0, (x0 - pad) * scale)
+    by0 = max(0, (y0 - pad) * scale)
+    bx1 = min(w, (x1 + 1 + pad) * scale)
+    by1 = min(h, (y1 + 1 + pad) * scale)
+    if bx1 - bx0 < 40 or by1 - by0 < 40:
+        return None
+    return bx0, by0, bx1, by1
+
+
+def _estimate_skew_deg_from_image(img: Image.Image) -> float:
+    """粗估图片倾斜角（度），范围约 ±8°。"""
+    gray = img.convert("L")
+    w, h = gray.size
+    scale = max(1, max(w, h) // 700)
+    small = gray.resize((max(16, w // scale), max(16, h // scale)))
+    sw, sh = small.size
+    raw = small.tobytes()
+    thr = 168
+    best_angle = 0.0
+    best_score = -1.0
+    for tenths in range(-80, 81, 5):
+        angle = tenths / 10.0
+        rot = small.rotate(angle, resample=_PIL_BILINEAR, fillcolor=255)
+        data = rot.tobytes()
+        # 水平投影方差：文字行对齐时更大
+        row_sums = [
+            sum(1 for x in range(0, sw, 2) if data[y * sw + x] < thr) for y in range(sh)
+        ]
+        mean = sum(row_sums) / max(len(row_sums), 1)
+        var = sum((v - mean) ** 2 for v in row_sums) / max(len(row_sums), 1)
+        if var > best_score:
+            best_score = var
+            best_angle = angle
+    if abs(best_angle) < 0.35:
+        return 0.0
+    return max(-8.0, min(8.0, best_angle))
+
+
+def prepare_phone_scan_image(img: Image.Image) -> tuple[Image.Image, list[str]]:
+    """
+    单张翻拍图：裁纸边 → 纠偏 → 增强。
+    返回 (结果图, 步骤说明)。
+    """
+    notes: list[str] = []
+    work = img.convert("RGB")
+    box = _detect_paper_bbox_px(work)
+    if box is not None:
+        work = work.crop(box)
+        notes.append("已裁纸边")
+    angle = _estimate_skew_deg_from_image(work)
+    if abs(angle) >= 0.4:
+        # PIL rotate：正角逆时针；纠偏需转回水平
+        work = work.rotate(
+            angle, resample=_PIL_BICUBIC, expand=True, fillcolor=(255, 255, 255)
+        )
+        notes.append(f"已纠偏 {angle:.1f}°")
+    work = _enhance_scan_image(work)
+    notes.append("已增强对比度")
+    return work, notes
+
+
+def _replace_page_with_image(
+    doc: pymupdf.Document, page_index: int, img: Image.Image, *, dpi: int = 150
+) -> None:
+    """用图像替换指定页（清除旋转，按可见尺寸重建）。"""
+    dpi = max(100, min(int(dpi or 150), 220))
+    page = doc[page_index]
+    vis_w, vis_h = page.rect.width, page.rect.height
+    # 按图像纵横比适配页面，避免强行拉伸
+    img_rgb = img.convert("RGB")
+    iw, ih = img_rgb.size
+    if iw < 1 or ih < 1:
+        return
+    page_ratio = vis_w / max(vis_h, 1)
+    img_ratio = iw / max(ih, 1)
+    if img_ratio >= page_ratio:
+        width_pt = vis_w
+        height_pt = vis_w / img_ratio
+    else:
+        height_pt = vis_h
+        width_pt = vis_h * img_ratio
+    buf = io.BytesIO()
+    img_rgb.save(buf, format="JPEG", quality=90, optimize=True)
+    jpeg = buf.getvalue()
+    new_page = doc.new_page(pno=page_index + 1, width=width_pt, height=height_pt)
+    new_page.insert_image(new_page.rect, stream=jpeg)
+    doc.delete_page(page_index)
+
+
+def enhance_phone_scan_pdf(
+    path: str | Path,
+    output_path: Optional[str | Path] = None,
+    password: str = "",
+    *,
+    dpi: int = 160,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> tuple[Path, list[str]]:
+    """
+    整理翻拍 PDF：逐页裁纸边/纠偏/增强，输出 *_整理.pdf。
+    返回 (输出路径, 说明)。
+    """
+    path = Path(path).expanduser().resolve()
+    if path.suffix.lower() != ".pdf":
+        raise ValueError("enhance_phone_scan_pdf 仅接受 PDF")
+    out = (
+        Path(output_path).expanduser().resolve()
+        if output_path
+        else path.with_name(f"{path.stem}_整理.pdf")
+    )
+    if out.exists() and out.resolve() != path.resolve():
+        out = _unique_output_path(out, also_avoid_existing=True)
+    notes: list[str] = []
+    doc = _open_doc(path, password)
+    try:
+        total = doc.page_count
+        changed = 0
+        for i in range(total):
+            if progress:
+                progress((i + 0.2) / max(total, 1), f"整理翻拍件 {i + 1}/{total}")
+            page = doc[i]
+            _normalize_page_boxes(page)
+            # 文字版跳过，避免误伤
+            if not _page_looks_scanned(page) and len(
+                re.sub(r"\s+", "", page.get_text("text") or "")
+            ) >= 80:
+                continue
+            zoom = max(dpi, 120) / 72.0
+            try:
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+            except Exception as exc:
+                if _is_cropbox_error(exc):
+                    _normalize_page_boxes(page)
+                    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+                else:
+                    notes.append(f"第 {i + 1} 页跳过：{exc}")
+                    continue
+            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            prepared, step_notes = prepare_phone_scan_image(img)
+            _replace_page_with_image(doc, i, prepared, dpi=dpi)
+            changed += 1
+            for s in step_notes:
+                tag = f"第{i + 1}页{s}"
+                if tag not in notes:
+                    notes.append(tag)
+        if changed <= 0:
+            raise ValueError("未找到可整理的扫描/翻拍页（或已是清晰文字版）")
+        tmp = out.with_suffix(out.suffix + ".tmp")
+        doc.save(tmp.as_posix(), garbage=4, deflate=True)
+        os.replace(str(tmp), str(out))
+        if progress:
+            progress(1.0, "翻拍整理完成")
+        notes.insert(0, f"已整理 {changed}/{total} 页")
+        return out, notes
+    finally:
+        doc.close()
+
+
+def enhance_phone_scan_file(
+    path: str | Path,
+    output_path: Optional[str | Path] = None,
+    password: str = "",
+    *,
+    dpi: int = 160,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> tuple[Path, list[str]]:
+    """整理翻拍图片或 PDF，统一输出 PDF。"""
+    path = Path(path).expanduser().resolve()
+    suf = path.suffix.lower()
+    if suf in IMAGE_EXTENSIONS:
+        if progress:
+            progress(0.2, f"处理图片 {path.name}")
+        with Image.open(path) as im:
+            prepared, step_notes = prepare_phone_scan_image(im)
+        out = (
+            Path(output_path).expanduser().resolve()
+            if output_path
+            else path.with_name(f"{path.stem}_整理.pdf")
+        )
+        if out.suffix.lower() != ".pdf":
+            out = out.with_suffix(".pdf")
+        if out.exists():
+            out = _unique_output_path(out, also_avoid_existing=True)
+        # 单图直接成页
+        doc = pymupdf.open()
+        try:
+            w_pt = prepared.width * 72.0 / max(dpi, 120)
+            h_pt = prepared.height * 72.0 / max(dpi, 120)
+            # 限制过大页面
+            max_side = 900
+            scale = min(1.0, max_side / max(w_pt, h_pt))
+            page = doc.new_page(width=w_pt * scale, height=h_pt * scale)
+            buf = io.BytesIO()
+            prepared.convert("RGB").save(buf, format="JPEG", quality=90, optimize=True)
+            page.insert_image(page.rect, stream=buf.getvalue())
+            tmp = out.with_suffix(out.suffix + ".tmp")
+            doc.save(tmp.as_posix(), garbage=4, deflate=True)
+            os.replace(str(tmp), str(out))
+        finally:
+            doc.close()
+        if progress:
+            progress(1.0, "图片整理完成")
+        return out, ["图片已整理成 PDF"] + step_notes
+    if suf == ".pdf":
+        return enhance_phone_scan_pdf(
+            path, output_path=output_path, password=password, dpi=dpi, progress=progress
+        )
+    raise ValueError(f"不支持的文件类型：{path.name}")
 
 
 def normalize_size_targets(raw: object) -> dict[str, tuple[float, str]]:
@@ -6740,12 +7193,18 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         ok, tip = check_ocr_dependency()
         ocr_status_var.set(tip)
         if not ok:
-            messagebox.showwarning(APP_NAME, tip)
             ocr_var.set(False)
+            if messagebox.askyesno(
+                APP_NAME,
+                tip + "\n\n是否打开「安装 OCR」向导？",
+            ):
+                show_ocr_install_dialog()
 
     ttk.Checkbutton(
         law3, text="OCR 文字层", variable=ocr_var, command=on_ocr_toggled
     ).pack(side=tk.LEFT)
+    ocr_setup_btn = ttk.Button(law3, text="安装 OCR…", width=10)
+    ocr_setup_btn.pack(side=tk.LEFT, padx=(6, 0))
     ttk.Checkbutton(law3, text="脱敏涂黑", variable=redact_var).pack(side=tk.LEFT, padx=(8, 0))
     ttk.Checkbutton(law3, text="涂前预览", variable=redact_preview_var).pack(
         side=tk.LEFT, padx=(6, 0)
@@ -6760,6 +7219,35 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     redact_preview_btn = ttk.Button(law3b, text="预览脱敏命中")
     redact_preview_btn.pack(side=tk.LEFT)
     ttk.Label(sensitive_box, textvariable=ocr_status_var, foreground="#666666").pack(
+        anchor=tk.W, pady=(2, 0)
+    )
+
+    intake_box = make_collapsible(
+        tab_lawyer, "进料：翻拍整理 / 手机传入", expanded=True
+    )
+    intake_row = ttk.Frame(intake_box)
+    intake_row.pack(fill=tk.X)
+    enhance_scan_btn = ttk.Button(intake_row, text="一键整理翻拍件")
+    enhance_scan_btn.pack(side=tk.LEFT)
+    inbox_open_btn = ttk.Button(intake_row, text="打开收件夹")
+    inbox_open_btn.pack(side=tk.LEFT, padx=(6, 0))
+    inbox_import_btn = ttk.Button(intake_row, text="从收件夹导入")
+    inbox_import_btn.pack(side=tk.LEFT, padx=(6, 0))
+    _inbox_hint = (
+        "微信/数据线存到「文档\\PDF卷王-手机传入」，点导入；翻拍件先整理再 OCR/脱敏。"
+        if sys.platform.startswith("win")
+        else "隔空投送/微信存到「文档/PDF卷王-手机传入」，点导入；翻拍件先整理再 OCR/脱敏。"
+    )
+    track_wrap_label(
+        ttk.Label(
+            intake_box,
+            text=_inbox_hint,
+            foreground="#666666",
+            wraplength=860,
+        )
+    ).pack(anchor=tk.W, pady=(4, 0))
+    inbox_status_var = tk.StringVar(value="")
+    ttk.Label(intake_box, textvariable=inbox_status_var, foreground="#555555").pack(
         anchor=tk.W, pady=(2, 0)
     )
 
@@ -6837,7 +7325,16 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         law_actions, textvariable=case_order_var, values=order_names, width=14, state="readonly"
     )
     order_combo.pack(side=tk.LEFT, padx=(6, 0))
-    for _btn in (service_btn, rename_btn, order_btn, redact_preview_btn):
+    for _btn in (
+        service_btn,
+        rename_btn,
+        order_btn,
+        redact_preview_btn,
+        ocr_setup_btn,
+        enhance_scan_btn,
+        inbox_open_btn,
+        inbox_import_btn,
+    ):
         extra_busy_buttons.append(_btn)
 
     law6 = ttk.Frame(tab_lawyer)
@@ -9488,10 +9985,336 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             return
         show_redact_preview_dialog(paths, opts)
 
+    def show_ocr_install_dialog() -> None:
+        """OCR 安装引导 + 自检。"""
+        dlg = tk.Toplevel(root)
+        dlg.title("安装 OCR（Tesseract）")
+        dlg.transient(root)
+        dlg.grab_set()
+        dlg.minsize(520, 360)
+        status_var = tk.StringVar(value="")
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, textvariable=status_var, wraplength=480).pack(anchor=tk.W)
+        tip_box = tk.Text(body, height=12, wrap=tk.WORD)
+        tip_box.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        tip_box.configure(state=tk.DISABLED)
+        btn_row = ttk.Frame(body)
+        btn_row.pack(fill=tk.X, pady=(10, 0))
+
+        def refresh_plan() -> dict:
+            plan = ocr_install_plan()
+            status_var.set(
+                ("✓ " if plan.get("ok") else "✗ ") + str(plan.get("status") or "")
+            )
+            lines = [
+                str(plan.get("title") or ""),
+                "",
+                "安装命令 / 步骤：",
+            ]
+            for cmd in plan.get("commands") or []:
+                lines.append(f"  {cmd}")
+            notes = str(plan.get("notes") or "").strip()
+            if notes:
+                lines.extend(["", notes])
+            tip_box.configure(state=tk.NORMAL)
+            tip_box.delete("1.0", tk.END)
+            tip_box.insert(tk.END, "\n".join(lines))
+            tip_box.configure(state=tk.DISABLED)
+            auto_btn.configure(
+                state=(tk.NORMAL if plan.get("can_auto_install") else tk.DISABLED)
+            )
+            if plan.get("ok"):
+                ocr_status_var.set(str(plan.get("status") or ""))
+            return plan
+
+        def copy_cmds() -> None:
+            plan = ocr_install_plan()
+            text = "\n".join(str(c) for c in (plan.get("commands") or []))
+            try:
+                root.clipboard_clear()
+                root.clipboard_append(text)
+                messagebox.showinfo(APP_NAME, "已复制安装命令到剪贴板。", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror(APP_NAME, str(exc), parent=dlg)
+
+        def open_help() -> None:
+            plan = ocr_install_plan()
+            url = str(plan.get("help_url") or "").strip()
+            if url:
+                webbrowser.open(url)
+
+        def do_auto() -> None:
+            if busy.get():
+                return
+
+            def work() -> None:
+                try:
+                    ok, msg = try_auto_install_tesseract(
+                        progress=lambda _p, m: root.after(
+                            0, lambda: status_var.set(m)
+                        )
+                    )
+                except Exception as exc:
+                    ok, msg = False, str(exc)
+
+                def done() -> None:
+                    set_busy(False)
+                    refresh_plan()
+                    if ok:
+                        messagebox.showinfo(APP_NAME, msg, parent=dlg)
+                    else:
+                        messagebox.showwarning(APP_NAME, msg, parent=dlg)
+
+                root.after(0, done)
+
+            set_busy(True)
+            status_var.set("正在安装，请稍候（可能需要几分钟）…")
+            threading.Thread(target=work, daemon=True).start()
+
+        ttk.Button(btn_row, text="重新检测", command=refresh_plan).pack(side=tk.LEFT)
+        ttk.Button(btn_row, text="复制命令", command=copy_cmds).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_row, text="打开说明页", command=open_help).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+        auto_btn = ttk.Button(btn_row, text="一键安装", command=do_auto)
+        auto_btn.pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_row, text="关闭", command=dlg.destroy).pack(side=tk.RIGHT)
+        refresh_plan()
+
+    def selected_scan_sources() -> list[Path]:
+        """列表选中项；无选中则全部。仅 PDF/图片。"""
+        sel = list(listbox.curselection())
+        pool = [files[i] for i in sel] if sel else list(files)
+        out: list[Path] = []
+        for p in pool:
+            suf = p.suffix.lower()
+            if suf == ".pdf" or suf in IMAGE_EXTENSIONS:
+                out.append(p)
+        return out
+
+    def run_enhance_phone_scans() -> None:
+        paths = selected_scan_sources()
+        if not paths:
+            messagebox.showinfo(APP_NAME, "请先添加翻拍 PDF 或图片。")
+            return
+        # 预览第一份：整理前后对比
+        sample = paths[0]
+        dlg = tk.Toplevel(root)
+        dlg.title("整理翻拍件预览")
+        dlg.transient(root)
+        dlg.grab_set()
+        dlg.minsize(640, 420)
+        ttk.Label(
+            dlg,
+            text=f"将对 {len(paths)} 个文件做：裁纸边 → 纠偏 → 增强对比度。\n"
+            f"预览样本：{sample.name}",
+            wraplength=600,
+        ).pack(anchor=tk.W, padx=14, pady=(12, 6))
+        panes = ttk.Frame(dlg)
+        panes.pack(fill=tk.BOTH, expand=True, padx=14)
+        left = ttk.LabelFrame(panes, text="整理前", padding=4)
+        right = ttk.LabelFrame(panes, text="整理后", padding=4)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        before_lbl = ttk.Label(left)
+        after_lbl = ttk.Label(right)
+        before_lbl.pack()
+        after_lbl.pack()
+        note_var = tk.StringVar(value="正在生成预览…")
+        ttk.Label(dlg, textvariable=note_var, foreground="#555555").pack(
+            anchor=tk.W, padx=14, pady=6
+        )
+        result = {"ok": False}
+        row = ttk.Frame(dlg)
+        row.pack(fill=tk.X, padx=14, pady=(0, 12))
+        go_btn = ttk.Button(row, text="确认整理全部", state=tk.DISABLED)
+        go_btn.pack(side=tk.RIGHT)
+        ttk.Button(row, text="取消", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 8))
+
+        preview_imgs: dict[str, object] = {}
+
+        def load_preview() -> None:
+            try:
+                from PIL import ImageTk
+
+                if sample.suffix.lower() in IMAGE_EXTENSIONS:
+                    with Image.open(sample) as im:
+                        before = im.convert("RGB")
+                        after, steps = prepare_phone_scan_image(before)
+                else:
+                    before = render_page_preview(
+                        sample, 0, open_password_var.get(), max_side=360
+                    )
+                    # 用较高分辨率做整理预览
+                    doc = _open_doc(sample, open_password_var.get())
+                    try:
+                        page = doc[0]
+                        pix = page.get_pixmap(
+                            matrix=pymupdf.Matrix(1.6, 1.6), alpha=False
+                        )
+                        src_img = Image.frombytes(
+                            "RGB", (pix.width, pix.height), pix.samples
+                        )
+                    finally:
+                        doc.close()
+                    after, steps = prepare_phone_scan_image(src_img)
+
+                def fit(im: Image.Image, side: int = 300) -> Image.Image:
+                    im = im.copy()
+                    im.thumbnail((side, side))
+                    return im
+
+                bf, af = fit(before), fit(after)
+                preview_imgs["b"] = ImageTk.PhotoImage(bf)
+                preview_imgs["a"] = ImageTk.PhotoImage(af)
+                before_lbl.configure(image=preview_imgs["b"])  # type: ignore[arg-type]
+                after_lbl.configure(image=preview_imgs["a"])  # type: ignore[arg-type]
+                note_var.set("预览步骤：" + "、".join(steps))
+                go_btn.configure(state=tk.NORMAL)
+            except Exception as exc:
+                note_var.set(f"预览失败：{exc}")
+
+        def confirm() -> None:
+            result["ok"] = True
+            dlg.destroy()
+
+        go_btn.configure(command=confirm)
+        dlg.after(60, load_preview)
+        dlg.wait_window()
+        if not result["ok"]:
+            return
+        if busy.get():
+            return
+
+        def work() -> None:
+            outputs: list[Path] = []
+            errors: list[str] = []
+            total = len(paths)
+            for i, src in enumerate(paths):
+                try:
+
+                    def _prog(p: float, msg: str, _i=i, _t=total) -> None:
+                        val = int(100 * (_i + max(0.0, min(p, 1.0))) / max(_t, 1))
+
+                        def ui() -> None:
+                            prog.configure(value=val)
+                            status_var.set(msg)
+
+                        root.after(0, ui)
+
+                    out, notes = enhance_phone_scan_file(
+                        src,
+                        password=open_password_var.get(),
+                        progress=_prog,
+                    )
+                    outputs.append(out)
+                    log_line(f"翻拍整理：{src.name} → {out.name}（{'；'.join(notes[:4])}）")
+                except Exception as exc:
+                    errors.append(f"{src.name}：{exc}")
+                    log_line(f"翻拍整理失败：{src.name} — {exc}")
+
+            def done() -> None:
+                set_busy(False)
+                for out in outputs:
+                    if out not in files:
+                        files.append(out)
+                if outputs:
+                    last_output_files.clear()
+                    last_output_files.extend(outputs)
+                    result_btn.configure(state=tk.NORMAL)
+                refresh_list()
+                msg = f"完成 {len(outputs)}/{total}。"
+                if errors:
+                    msg += "\n失败：\n" + "\n".join(errors[:6])
+                messagebox.showinfo(APP_NAME, msg)
+
+            root.after(0, done)
+
+        set_busy(True)
+        status_var.set("正在整理翻拍件…")
+        threading.Thread(target=work, daemon=True).start()
+
+    def refresh_inbox_status() -> None:
+        folder = ensure_phone_inbox()
+        items = list_phone_inbox_files(folder)
+        inbox_status_var.set(f"收件夹：{folder}　（{len(items)} 个可导入）")
+
+    def open_phone_inbox() -> None:
+        folder = ensure_phone_inbox()
+        refresh_inbox_status()
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            elif sys.platform.startswith("win"):
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"无法打开收件夹：{exc}")
+            return
+        if sys.platform.startswith("win"):
+            how = (
+                "请用微信/QQ 电脑版另存、数据线拷贝或网盘同步，"
+                "把手机照片放进此文件夹，再点「从收件夹导入」。"
+            )
+        elif sys.platform == "darwin":
+            how = (
+                "请用隔空投送 / 微信电脑版 / 网盘，把手机照片存入此文件夹，"
+                "再点「从收件夹导入」。"
+            )
+        else:
+            how = "请把手机照片拷入此文件夹，再点「从收件夹导入」。"
+        messagebox.showinfo(
+            APP_NAME,
+            f"已打开收件夹：\n{folder}\n\n{how}",
+        )
+
+    def import_from_phone_inbox() -> None:
+        folder = ensure_phone_inbox()
+        items = list_phone_inbox_files(folder)
+        refresh_inbox_status()
+        if not items:
+            messagebox.showinfo(
+                APP_NAME,
+                f"收件夹里还没有图片/PDF。\n\n路径：\n{folder}",
+            )
+            return
+        # 默认只导入尚未在列表中的
+        existing = {p.resolve() for p in files}
+        fresh = [p for p in items if p.resolve() not in existing]
+        if not fresh:
+            if messagebox.askyesno(
+                APP_NAME,
+                f"收件夹 {len(items)} 个文件均已在列表中。\n是否仍全部再加入？",
+            ):
+                fresh = items
+            else:
+                return
+        info = add_paths([str(p) for p in fresh], source="收件夹")
+        refresh_inbox_status()
+        n = int(info.get("added") or 0) + int(info.get("convert_added") or 0)
+        log_line(f"从收件夹导入 {n} 个文件：{folder}")
+        if n and messagebox.askyesno(
+            APP_NAME,
+            f"已导入 {n} 个文件。\n是否立即「一键整理翻拍件」？",
+        ):
+            # 选中刚导入的项
+            listbox.selection_clear(0, tk.END)
+            for i, p in enumerate(files):
+                if p.resolve() in {x.resolve() for x in fresh}:
+                    listbox.selection_set(i)
+            run_enhance_phone_scans()
+
     service_btn.configure(command=run_service_export)
     rename_btn.configure(command=run_batch_rename)
     order_btn.configure(command=run_case_order)
     redact_preview_btn.configure(command=run_redact_preview_only)
+    ocr_setup_btn.configure(command=show_ocr_install_dialog)
+    enhance_scan_btn.configure(command=run_enhance_phone_scans)
+    inbox_open_btn.configure(command=open_phone_inbox)
+    inbox_import_btn.configure(command=import_from_phone_inbox)
+    refresh_inbox_status()
     recipe_save_btn.configure(command=save_named_recipe)
     recipe_apply_btn.configure(command=apply_named_recipe)
     order_save_btn = ttk.Button(law6, text="存顺序", command=save_case_order)
