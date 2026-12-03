@@ -50,7 +50,7 @@ _PIL_BICUBIC = getattr(getattr(Image, "Resampling", Image), "BICUBIC", Image.BIC
 
 APP_NAME = "PDF卷王 · 文书减容"
 APP_BUNDLE_NAME = "PDF卷王"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 APP_EDITION = "广西瀛桂律师事务所专用版"
 APP_AUTHOR = "唐学智"
 APP_COPYRIGHT = "Copyright © 2026 唐学智 版权所有"

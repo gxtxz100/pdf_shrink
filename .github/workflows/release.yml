@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.1.1)"
+        description: "Release tag (e.g. v2.1.2)"
         required: false
-        default: "v2.1.1"
+        default: "v2.1.2"
 
 permissions:
   contents: write
@@ -50,34 +50,53 @@ jobs:
       - name: Build Windows single-file .exe
         shell: pwsh
         run: |
+          # 下载文件名用 ASCII，避免 GitHub Release 中文名被吃成 PDF.-
           pyinstaller `
             --noconfirm `
             --clean `
             --onefile `
             --windowed `
-            --name "PDF卷王-Windows-x64" `
+            --name "PDFShrink-Windows-x64" `
             --icon "assets/icon.ico" `
             --add-data "assets/icon_app.png;assets" `
             --version-file "assets/win_version_info.txt" `
-            --collect-all tkinterdnd2 `
+            --hidden-import tkinterdnd2 `
+            --collect-submodules tkinterdnd2 `
+            --strip `
             --exclude-module pytest `
             --exclude-module unittest `
             --exclude-module pydoc `
             --exclude-module doctest `
             --exclude-module sqlite3 `
+            --exclude-module matplotlib `
+            --exclude-module numpy `
+            --exclude-module pandas `
+            --exclude-module scipy `
+            --exclude-module IPython `
+            --exclude-module notebook `
+            --exclude-module jupyter `
+            --exclude-module tornado `
+            --exclude-module setuptools `
+            --exclude-module pkg_resources `
+            --exclude-module ensurepip `
+            --exclude-module lib2to3 `
+            --exclude-module pydoc_data `
+            --exclude-module xmlrpc `
+            --exclude-module PIL.ImageQt `
             pdf_shrink.py
 
       - name: Verify executable exists
         shell: pwsh
         run: |
-          $exe = Get-Item "dist/PDF卷王-Windows-x64.exe"
+          $exe = Get-Item "dist/PDFShrink-Windows-x64.exe"
           Write-Host "Built $($exe.Name): $([math]::Round($exe.Length / 1MB, 2)) MB"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PDF卷王-Windows-x64
-          path: dist/PDF卷王-Windows-x64.exe
+          name: PDFShrink-Windows-x64
+          path: dist/PDFShrink-Windows-x64.exe
+          compression-level: 9
 
   build-macos:
     name: Build macOS (${{ matrix.label }})
@@ -89,12 +108,12 @@ jobs:
             os: macos-15
             arch: arm64
             min_macos: "11.0"
-            dmg_name: PDF卷王-macOS-AppleSilicon-arm64.dmg
+            dmg_name: PDFShrink-macOS-AppleSilicon-arm64.dmg
           - label: Intel (x86_64)
             os: macos-15-intel
             arch: x86_64
             min_macos: "10.15"
-            dmg_name: PDF卷王-macOS-Intel-x86_64.dmg
+            dmg_name: PDFShrink-macOS-Intel-x86_64.dmg
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -148,6 +167,7 @@ jobs:
       - name: Build macOS .app (${{ matrix.arch }})
         run: |
           source .venv/bin/activate
+          # .app 显示名仍为 PDF卷王；下载用的 DMG 文件名用 ASCII
           pyinstaller \
             --noconfirm \
             --clean \
@@ -158,12 +178,37 @@ jobs:
             --add-data "assets/icon_app.png:assets" \
             --target-arch "${{ matrix.arch }}" \
             --osx-bundle-identifier "cn.yinggui.pdfshrink" \
+            --strip \
             --exclude-module pytest \
             --exclude-module unittest \
             --exclude-module pydoc \
             --exclude-module doctest \
             --exclude-module sqlite3 \
+            --exclude-module matplotlib \
+            --exclude-module numpy \
+            --exclude-module pandas \
+            --exclude-module scipy \
+            --exclude-module IPython \
+            --exclude-module notebook \
+            --exclude-module jupyter \
+            --exclude-module tornado \
+            --exclude-module setuptools \
+            --exclude-module pkg_resources \
+            --exclude-module ensurepip \
+            --exclude-module lib2to3 \
+            --exclude-module pydoc_data \
+            --exclude-module xmlrpc \
+            --exclude-module PIL.ImageQt \
             pdf_shrink.py
+
+          # 再剥一层符号，减小体积（签名前执行）
+          APP="dist/PDF卷王.app"
+          find "$APP" -type f \( -name "*.so" -o -name "*.dylib" -o -name "PDF卷王" \) -print0 \
+            | while IFS= read -r -d '' f; do
+                strip -x "$f" 2>/dev/null || true
+              done
+          # 去掉常见无用 locale / 测试残留
+          find "$APP" -type d \( -name "tests" -o -name "test" -o -name "__pycache__" \) -prune -exec rm -rf {} + 2>/dev/null || true
 
       - name: Configure Info.plist, sign .app, package .dmg, and verify
         env:
@@ -472,6 +517,7 @@ jobs:
         with:
           name: ${{ matrix.dmg_name }}
           path: dist/${{ matrix.dmg_name }}
+          compression-level: 9
 
   release:
     name: Create GitHub Release
@@ -493,7 +539,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="${{ github.event.inputs.tag || 'v2.1.1' }}"
+            TAG="${{ github.event.inputs.tag || 'v2.1.2' }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -509,27 +555,25 @@ jobs:
 
             > **版权声明**：Copyright © 2026 唐学智 版权所有（保留所有权利）。
 
-            ### 本版本主要亮点（v2.1.1）
+            ### 本版本主要亮点（v2.1.2）
 
-            - **一键整理翻拍件**：裁纸边 → 纠偏 → 增强，带前后预览；输出后再 OCR/脱敏
-            - **安装 OCR 向导**：检测 Tesseract / chi_sim；macOS 可一键 brew 安装
-            - **手机传入收件夹**：各系统「文档」下的 `PDF卷王-手机传入`（Windows / macOS 路径与说明自动适配）
-            - **精准脱敏**（承继）：额外词整词命中；翻拍/旋转页烧黑可靠；预览与正式处理一致
-            - **骑缝 / 页面框**：旋转页骑缝可见；CropBox 越界自动修正
+            - **安装包瘦身**：排除无关依赖、strip 符号；下载文件名改为 ASCII，避免中文名在 GitHub 上乱码
+            - **一键整理翻拍件 / OCR 安装向导 / 跨平台手机传入收件夹**（承继 2.1.1）
+            - **精准脱敏、骑缝与旋转页修复**（承继 1.9+）
 
             ### 下载对应版本
 
             | 系统 / 芯片 | 下载文件 | 安装与使用方式 |
             |------------|----------|----------|
-            | **Windows (64位)** | `PDF卷王-Windows-x64.exe` | 下载后直接双击运行 |
-            | **macOS Apple 芯片（M1/M2/M3/M4）** | `PDF卷王-macOS-AppleSilicon-arm64.dmg` | 双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」 |
-            | **macOS Intel 芯片** | `PDF卷王-macOS-Intel-x86_64.dmg` | 双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」 |
+            | **Windows (64位)** | `PDFShrink-Windows-x64.exe` | 下载后直接双击运行 |
+            | **macOS Apple 芯片（M1/M2/M3/M4）** | `PDFShrink-macOS-AppleSilicon-arm64.dmg` | 双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」 |
+            | **macOS Intel 芯片** | `PDFShrink-macOS-Intel-x86_64.dmg` | 双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」 |
 
             ### macOS 重要使用说明
 
             1. **已通过 Apple 官方签名与公证**：直接双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」即可双击运行，无需额外放行设置。
             2. **转发或存入网盘请直接传 `.dmg` 单文件**：切勿把安装好的 `PDF卷王.app` 放进百度网盘同步空间、微信文件夹或经 Windows 中转，否则会丢失 macOS 应用内部的符号链接和可执行权限，导致应用损坏无法打开。
           files: |
-            release-files/PDF卷王-Windows-x64.exe
-            release-files/PDF卷王-macOS-AppleSilicon-arm64.dmg
-            release-files/PDF卷王-macOS-Intel-x86_64.dmg
+            release-files/PDFShrink-Windows-x64.exe
+            release-files/PDFShrink-macOS-AppleSilicon-arm64.dmg
+            release-files/PDFShrink-macOS-Intel-x86_64.dmg

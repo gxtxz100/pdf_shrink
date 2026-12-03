@@ -6,9 +6,9 @@
 
 前往 GitHub Releases 页面下载对应系统成品：
 
-- **Windows (64位)**：`PDF卷王-Windows-x64.exe`（下载直接双击运行）
-- **macOS Apple 芯片（M1/M2/M3/M4）**：`PDF卷王-macOS-AppleSilicon-arm64.dmg`
-- **macOS Intel 芯片**：`PDF卷王-macOS-Intel-x86_64.dmg`
+- **Windows (64位)**：`PDFShrink-Windows-x64.exe`（下载直接双击运行）
+- **macOS Apple 芯片（M1/M2/M3/M4）**：`PDFShrink-macOS-AppleSilicon-arm64.dmg`（安装后为 `PDF卷王.app`）
+- **macOS Intel 芯片**：`PDFShrink-macOS-Intel-x86_64.dmg`（安装后为 `PDF卷王.app`）
 
 ### macOS 安装与首次打开说明
 
@@ -56,6 +56,11 @@ python3 pdf_shrink.py --gui
 压缩时若也要加页码等，需在压缩页勾选「同时应用整理与页码」。底部左侧为「将执行：…」，右侧仅主按钮与「打开结果位置」。「预览对比」在压缩页；关闭窗口即可退出。
 
 ## 更新说明
+
+### v2.1.2（2026-12-03）
+
+- 安装包瘦身：排除无关依赖、strip；下载文件名改为 ASCII（`PDFShrink-*.exe/dmg`），避免 GitHub 中文名乱码
+- 功能同 2.1.1（翻拍整理 / OCR 向导 / 跨平台手机传入）
 
 ### v2.1.1（2026-12-03）
 
