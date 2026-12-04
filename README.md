@@ -1,4 +1,4 @@
-# PDF卷王 · 文书减容
+# PDF律卷王 · 文书减容
 
 轻量 PDF 工具：压缩、合并拆分、去空白页、旋转、页码、图片/Word/Excel/PPT 转 PDF，以及密码移除/保留/设置。支持图形界面和命令行。
 
@@ -6,20 +6,28 @@
 
 前往 GitHub Releases 页面下载对应系统成品：
 
-- **Windows (64位)**：`PDFShrink-Windows-x64.exe`（下载直接双击运行）
-- **macOS Apple 芯片（M1/M2/M3/M4）**：`PDFShrink-macOS-AppleSilicon-arm64.dmg`（安装后为 `PDF卷王.app`）
-- **macOS Intel 芯片**：`PDFShrink-macOS-Intel-x86_64.dmg`（安装后为 `PDF卷王.app`）
+**主程序（律师使用）**
+
+- **Windows (64位)**：`PDFLvJuanWang-Windows-x64.exe`（下载直接双击运行）
+- **macOS Apple 芯片（M1/M2/M3/M4）**：`PDFLvJuanWang-macOS-AppleSilicon-arm64.dmg`（安装后为 `PDF律卷王.app`）
+- **macOS Intel 芯片**：`PDFLvJuanWang-macOS-Intel-x86_64.dmg`（安装后为 `PDF律卷王.app`）
+
+**发码工具（仅管理员）**
+
+- **Windows**：`PDFLvJuanWang-LicenseTool-Windows-x64.exe`
+- **macOS Apple 芯片**：`PDFLvJuanWang-LicenseTool-macOS-AppleSilicon-arm64.dmg`（`PDF律卷王发码.app`）
+- **macOS Intel**：`PDFLvJuanWang-LicenseTool-macOS-Intel-x86_64.dmg`（`PDF律卷王发码.app`）
 
 ### macOS 安装与首次打开说明
 
-1. 双击 `.dmg` 镜像，将 `PDF卷王.app` 拖入旁边的 `Applications`（应用程序）文件夹即可。
+1. 双击 `.dmg` 镜像，将 `PDF律卷王.app` 拖入旁边的 `Applications`（应用程序）文件夹即可。
 2. **如需存入百度网盘同步空间或通过微信转发给同事**：请直接保存/分享 `.dmg` 单文件，**切勿把解压/安装出来的 `.app` 文件夹直接放进网盘同步或经过 Windows 传输**，否则会丢失 macOS 应用内部的符号链接和可执行权限导致应用损坏无法打开。
-3. **正式版已通过 Apple Developer ID 签名与公证**，下载后可直接打开。如自行编译未公证版本并在 macOS 15 / 26 遇到安全提示，可在「系统设置 → 隐私与安全性」底部点击「仍要打开」，或在终端执行：`xattr -dr com.apple.quarantine "/Applications/PDF卷王.app"`。
+3. **正式版已通过 Apple Developer ID 签名与公证**，下载后可直接打开。如自行编译未公证版本并在 macOS 15 / 26 遇到安全提示，可在「系统设置 → 隐私与安全性」底部点击「仍要打开」，或在终端执行：`xattr -dr com.apple.quarantine "/Applications/PDF律卷王.app"`。
 
 ### 右键「打开方式」
 
-- **macOS**：安装正式版后，可在 Finder 中对 PDF / 图片 / Word 右键 →「打开方式」→ 选择 `PDF卷王`；也可把文件拖到程序坞图标上。
-- **Windows**：对 PDF 右键 →「打开方式」→「选择其他应用」→ 浏览选中 `PDF卷王-Windows-x64.exe`，勾选「始终使用此应用打开」。也可把文件拖到 exe 图标上。
+- **macOS**：安装正式版后，可在 Finder 中对 PDF / 图片 / Word 右键 →「打开方式」→ 选择 `PDF律卷王`；也可把文件拖到程序坞图标上。
+- **Windows**：对 PDF 右键 →「打开方式」→「选择其他应用」→ 浏览选中 `PDFLvJuanWang-Windows-x64.exe`，勾选「始终使用此应用打开」。也可把文件拖到 exe 图标上。
 
 ## 源码运行（开发调试）
 
@@ -42,6 +50,25 @@ python3 pdf_shrink.py --gui
 
 也可双击 `启动.command`（macOS）。
 
+### 授权（律所内部试用）
+
+本软件采用**一人一码 + 本机绑定 + 到期日**离线授权：
+
+- 律师首次启动填写「使用人 + 注册码」完成激活，之后自动绑定本机
+- 默认试用截止 **2027-03-01**；到期后仍可打开浏览列表/预览，但不可压缩或处理
+- 授权信息保存在用户目录：`~/.pdf_shrink_license.json`
+
+管理员发码（**勿把发码工具发给律师**）：
+
+```bash
+# 图形发码工具（推荐）
+python3 license_tool.py
+
+# 或命令行
+python3 scripts/gen_license.py --id ZS001 --name 张三
+python3 scripts/gen_license.py --batch lawyers.csv --out codes.csv --expiry 2027-03-01
+```
+
 界面分四个页签；**底部主按钮会跟随当前页签**，方便只用其中一项：
 
 | 页签 | 主按钮 | 功能 |
@@ -57,9 +84,16 @@ python3 pdf_shrink.py --gui
 
 ## 更新说明
 
+### v2.2.0（2026-12-04）
+
+- **产品更名**：应用显示名改为 **PDF律卷王**（安装包 ASCII 文件名 `PDFLvJuanWang-*`）
+- **一人一码授权**：本地激活、绑定本机；默认试用至 **2027-03-01**；到期后可浏览不可处理
+- **发码工具三端安装包**：管理员专用 `PDFLvJuanWang-LicenseTool-*`（图形界面单人/批量 CSV 发码）
+- 底部「激活授权」、关于页可查看授权状态与本机编号
+
 ### v2.1.2（2026-12-03）
 
-- 安装包瘦身：排除无关依赖、strip；下载文件名改为 ASCII（`PDFShrink-*.exe/dmg`），避免 GitHub 中文名乱码
+- 安装包瘦身：排除无关依赖、strip；下载文件名改为 ASCII（当时为 `PDFShrink-*`），避免 GitHub 中文名乱码
 - 功能同 2.1.1（翻拍整理 / OCR 向导 / 跨平台手机传入）
 
 ### v2.1.1（2026-12-03）
@@ -68,7 +102,7 @@ python3 pdf_shrink.py --gui
 
 - **一键整理翻拍件**：裁纸边 → 纠偏 → 增强对比度，带整理前后预览；输出 `*_整理.pdf` 再进 OCR/脱敏
 - **安装 OCR…**：检测 Tesseract / chi_sim；macOS 支持一键 `brew install`；Windows/Linux 给命令与说明页
-- **手机传入**：默认在各系统「文档」下建 `PDF卷王-手机传入`（Windows 用系统「文档」已知文件夹；macOS 为 `~/Documents/…`；说明文案随系统切换）；「打开收件夹」「从收件夹导入」，可紧接整理翻拍件
+- **手机传入**：默认在各系统「文档」下建 `PDF律卷王-手机传入`（Windows 用系统「文档」已知文件夹；macOS 为 `~/Documents/…`；说明文案随系统切换）；「打开收件夹」「从收件夹导入」，可紧接整理翻拍件
 - 继承 v1.9：精准脱敏、翻拍件烧黑、骑缝/旋转页修复、脱敏预览对齐正式处理
 
 ### v1.9.0（2026-12-03）

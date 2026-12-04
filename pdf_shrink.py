@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PDF卷王 · 文书减容 — 轻量 PDF 压缩工具
+PDF律卷王 · 文书减容 — 轻量 PDF 压缩工具
 支持命令行与图形界面，支持拖入文件/文件夹，在体积与清晰度之间可调。
 
 Copyright © 2026 唐学智 版权所有
@@ -31,6 +31,20 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from license_core import (
+    LICENSE_DEFAULT_EXPIRY,
+    LICENSE_PATH,
+    LicenseState,
+    activate_license as _activate_license_core,
+    evaluate_license,
+    get_machine_id,
+    license_blocks_processing,
+    load_license_file,
+    make_license_code,
+    save_license_file,
+    verify_license_code,
+)
+
 try:
     import pymupdf
 except ImportError:
@@ -48,9 +62,9 @@ _PIL_BILINEAR = getattr(getattr(Image, "Resampling", Image), "BILINEAR", Image.B
 _PIL_BICUBIC = getattr(getattr(Image, "Resampling", Image), "BICUBIC", Image.BICUBIC)
 
 
-APP_NAME = "PDF卷王 · 文书减容"
-APP_BUNDLE_NAME = "PDF卷王"
-APP_VERSION = "2.1.2"
+APP_NAME = "PDF律卷王 · 文书减容"
+APP_BUNDLE_NAME = "PDF律卷王"
+APP_VERSION = "2.2.0"
 APP_EDITION = "广西瀛桂律师事务所专用版"
 APP_AUTHOR = "唐学智"
 APP_COPYRIGHT = "Copyright © 2026 唐学智 版权所有"
@@ -91,6 +105,12 @@ SESSION_SAFE_DEFAULTS: dict[str, object] = {
 PASSWORD_PREF_KEYS = frozenset(
     {"password", "new_password", "open_password", "new_password2"}
 )
+
+
+def activate_license(code: str, user_name: str = "") -> LicenseState:
+    """校验注册码并绑定当前机器。"""
+    return _activate_license_core(code, user_name=user_name, app_version=APP_VERSION)
+
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
 OFFICE_EXTENSIONS = {
@@ -3292,7 +3312,7 @@ def check_ocr_dependency(force: bool = False) -> tuple[bool, str]:
     return _OCR_READY_CACHE
 
 
-PHONE_INBOX_DIRNAME = "PDF卷王-手机传入"
+PHONE_INBOX_DIRNAME = "PDF律卷王-手机传入"
 
 
 def _user_documents_dir() -> Path:
@@ -3326,7 +3346,7 @@ def _user_documents_dir() -> Path:
 
 
 def phone_inbox_dir() -> Path:
-    """手机传入默认收件夹：各系统「文档」下的 PDF卷王-手机传入。"""
+    """手机传入默认收件夹：各系统「文档」下的 PDF律卷王-手机传入。"""
     return _user_documents_dir() / PHONE_INBOX_DIRNAME
 
 
@@ -3360,7 +3380,7 @@ def phone_inbox_howto_text(folder: Optional[Path] = None) -> str:
         )
         open_tip = "用文件管理器打开本文件夹即可放入文件。"
     return (
-        "【PDF卷王 · 手机传入收件夹】\n"
+        "【PDF律卷王 · 手机传入收件夹】\n"
         f"{APP_COPYRIGHT}\n\n"
         f"本机路径：\n{target}\n\n"
         "把手机拍的材料放到本文件夹，再在软件里点「从收件夹导入」。\n"
@@ -5338,6 +5358,12 @@ def _cli_progress(ratio: float, msg: str) -> None:
 
 
 def run_cli(args: argparse.Namespace) -> int:
+    blocked = license_blocks_processing()
+    if blocked:
+        print(f"授权校验失败：{blocked}")
+        print("请先在图形界面激活注册码，或联系管理员发放一人一码。")
+        return 2
+
     def ordered(paths: list[Path]) -> list[Path]:
         name = (args.order_template or "").strip()
         if not name:
@@ -5769,7 +5795,23 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         except Exception:
             pass
 
+    license_state = evaluate_license()
+    license_banner_var = tk.StringVar(value=license_state.banner)
+
+    def refresh_license_state() -> LicenseState:
+        nonlocal license_state
+        license_state = evaluate_license()
+        license_banner_var.set(license_state.banner)
+        return license_state
+
     def show_about() -> None:
+        st = refresh_license_state()
+        lic_lines = [
+            f"授权状态：{st.banner}",
+            f"本机编号：{get_machine_id()}",
+        ]
+        if st.user_id:
+            lic_lines.insert(0, f"用户编号：{st.user_id}")
         messagebox.showinfo(
             f"关于 {APP_NAME}",
             f"{APP_NAME} v{APP_VERSION}\n"
@@ -5778,6 +5820,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             "证据目录与书签、批量编号、电子送达导出。\n"
             "图片 / Word / Excel / PPT 可转 PDF（推荐安装 LibreOffice）。\n"
             "办案页可分组折叠、记配方、脱敏预览、本案归集与电子送达一键导出。\n\n"
+            + "\n".join(lic_lines)
+            + "\n\n"
             f"{APP_COPYRIGHT}\n"
             f"作者：{APP_AUTHOR}｜保留所有权利。",
             parent=root,
@@ -5865,6 +5909,9 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         font=("", 10),
     ).pack(side=tk.LEFT)
 
+    license_btn = ttk.Button(footer_row, text="激活授权", width=10)
+    license_btn.pack(side=tk.RIGHT, padx=(8, 0))
+
     copyright_lbl = ttk.Label(
         footer_row,
         text=f"{APP_COPYRIGHT}（保留所有权利）",
@@ -5874,6 +5921,14 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     )
     copyright_lbl.pack(side=tk.RIGHT)
     copyright_lbl.bind("<Button-1>", lambda _e: show_about())
+
+    license_banner_lbl = ttk.Label(
+        footer_wrap,
+        textvariable=license_banner_var,
+        foreground="#B45309",
+        font=("", 10),
+    )
+    license_banner_lbl.pack(fill=tk.X, pady=(4, 0))
 
     # ---- 1. 底部操作栏（永远固定在窗口底部可见）----
     action_row = ttk.Frame(main)
@@ -7234,9 +7289,9 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     inbox_import_btn = ttk.Button(intake_row, text="从收件夹导入")
     inbox_import_btn.pack(side=tk.LEFT, padx=(6, 0))
     _inbox_hint = (
-        "微信/数据线存到「文档\\PDF卷王-手机传入」，点导入；翻拍件先整理再 OCR/脱敏。"
+        "微信/数据线存到「文档\\PDF律卷王-手机传入」，点导入；翻拍件先整理再 OCR/脱敏。"
         if sys.platform.startswith("win")
-        else "隔空投送/微信存到「文档/PDF卷王-手机传入」，点导入；翻拍件先整理再 OCR/脱敏。"
+        else "隔空投送/微信存到「文档/PDF律卷王-手机传入」，点导入；翻拍件先整理再 OCR/脱敏。"
     )
     track_wrap_label(
         ttk.Label(
@@ -8028,6 +8083,157 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             }
         )
 
+    # 处理类按钮：未授权或到期后禁用；浏览/添加文件仍可用
+    process_buttons: list = []
+
+    def apply_license_controls() -> None:
+        st = refresh_license_state()
+        if st.status == "active":
+            license_banner_lbl.configure(foreground="#047857")
+            license_btn.configure(text="授权信息")
+        elif st.status == "expired":
+            license_banner_lbl.configure(foreground="#B45309")
+            license_btn.configure(text="续期激活")
+        else:
+            license_banner_lbl.configure(foreground="#B45309")
+            license_btn.configure(text="激活授权")
+        if busy.get():
+            return
+        proc_state = tk.NORMAL if st.can_process else tk.DISABLED
+        for btn in process_buttons:
+            try:
+                btn.configure(state=proc_state)
+            except Exception:
+                pass
+        chips = globals_ui.get("intent_chip_btns")
+        if isinstance(chips, dict):
+            for btn in chips.values():
+                try:
+                    btn.configure(state=proc_state)
+                except Exception:
+                    pass
+
+    def ensure_can_process(action: str = "处理") -> bool:
+        st = refresh_license_state()
+        if st.can_process:
+            return True
+        tip = st.message or st.banner
+        go = messagebox.askyesno(
+            APP_NAME,
+            f"当前无法{action}。\n\n{tip}\n\n是否打开激活窗口？",
+            parent=root,
+        )
+        if go:
+            show_license_dialog()
+        return False
+
+    def show_license_dialog(force: bool = False) -> None:
+        """激活 / 查看授权。force=True 时用于首次启动引导。"""
+        dlg = tk.Toplevel(root)
+        dlg.title("授权激活 — 一人一码")
+        dlg.transient(root)
+        dlg.grab_set()
+        dlg.minsize(460, 320)
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        st0 = refresh_license_state()
+        ttk.Label(
+            body,
+            text="本软件限瀛桂律所内部使用。每人一枚注册码，激活后绑定本机；"
+            f"默认试用至 {LICENSE_DEFAULT_EXPIRY}。到期后仍可浏览，不可压缩/处理。",
+            wraplength=420,
+        ).pack(anchor=tk.W)
+
+        mid_var = tk.StringVar(value=get_machine_id())
+        name_var = tk.StringVar(value=st0.user_name or "")
+        code_var = tk.StringVar(value="")
+        status_line = tk.StringVar(value=st0.banner)
+
+        form = ttk.Frame(body)
+        form.pack(fill=tk.X, pady=(12, 0))
+        ttk.Label(form, text="本机编号").grid(row=0, column=0, sticky=tk.W, pady=4)
+        mid_entry = ttk.Entry(form, textvariable=mid_var, width=36, state="readonly")
+        mid_entry.grid(row=0, column=1, sticky=tk.W, padx=(8, 0), pady=4)
+
+        def copy_machine_id() -> None:
+            try:
+                root.clipboard_clear()
+                root.clipboard_append(mid_var.get())
+                messagebox.showinfo(APP_NAME, "本机编号已复制。", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror(APP_NAME, str(exc), parent=dlg)
+
+        ttk.Button(form, text="复制", width=6, command=copy_machine_id).grid(
+            row=0, column=2, padx=(6, 0)
+        )
+        ttk.Label(form, text="使用人").grid(row=1, column=0, sticky=tk.W, pady=4)
+        ttk.Entry(form, textvariable=name_var, width=36).grid(
+            row=1, column=1, columnspan=2, sticky=tk.W, padx=(8, 0), pady=4
+        )
+        ttk.Label(form, text="注册码").grid(row=2, column=0, sticky=tk.W, pady=4)
+        ttk.Entry(form, textvariable=code_var, width=36).grid(
+            row=2, column=1, columnspan=2, sticky=tk.W, padx=(8, 0), pady=4
+        )
+        ttk.Label(
+            body,
+            textvariable=status_line,
+            foreground="#B45309",
+            wraplength=420,
+        ).pack(anchor=tk.W, pady=(10, 0))
+
+        btn_row = ttk.Frame(body)
+        btn_row.pack(fill=tk.X, pady=(14, 0))
+
+        def do_activate() -> None:
+            try:
+                st = activate_license(code_var.get(), name_var.get())
+            except ValueError as exc:
+                messagebox.showerror(APP_NAME, str(exc), parent=dlg)
+                return
+            except Exception as exc:
+                messagebox.showerror(APP_NAME, f"激活失败：{exc}", parent=dlg)
+                return
+            refresh_license_state()
+            apply_license_controls()
+            update_primary_action()
+            status_line.set(st.banner)
+            if st.can_process:
+                messagebox.showinfo(
+                    APP_NAME,
+                    f"激活成功。\n用户：{st.user_name or st.user_id}\n"
+                    f"有效期至：{st.expiry}\n已绑定本机。",
+                    parent=dlg,
+                )
+                dlg.destroy()
+            elif st.status == "expired":
+                messagebox.showwarning(
+                    APP_NAME,
+                    f"注册码有效但已到期（{st.expiry}）。\n可浏览，不可处理。请联系管理员续期。",
+                    parent=dlg,
+                )
+            else:
+                messagebox.showwarning(APP_NAME, st.message or st.banner, parent=dlg)
+
+        def do_close() -> None:
+            refresh_license_state()
+            apply_license_controls()
+            dlg.destroy()
+
+        ttk.Button(btn_row, text="激活并绑定本机", command=do_activate).pack(
+            side=tk.RIGHT
+        )
+        close_txt = "稍后浏览" if force and not st0.can_process else "关闭"
+        ttk.Button(btn_row, text=close_txt, command=do_close).pack(
+            side=tk.RIGHT, padx=(0, 8)
+        )
+        dlg.protocol("WM_DELETE_WINDOW", do_close)
+        try:
+            dlg.wait_visibility()
+            dlg.focus_force()
+        except Exception:
+            pass
+
     def set_busy(flag: bool) -> None:
         busy.set(flag)
         if flag:
@@ -8064,8 +8270,13 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                     btn.configure(state=state)
                 except Exception:
                     pass
+        try:
+            license_btn.configure(state=tk.NORMAL)
+        except Exception:
+            pass
         if not flag:
             refresh_result_btn_state()
+            apply_license_controls()
         update_primary_action()
 
     def remember_outputs(paths: Iterable[Path | str]) -> None:
@@ -8295,6 +8506,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         """压缩/安全处理。默认不带整理页选项；force_page_tools 或勾选「同时应用」时才带上。"""
         nonlocal last_output_dir
         if busy.get():
+            return
+        if not ensure_can_process("压缩/处理"):
             return
         work_list = selected_pdfs_or_all()
         if not work_list:
@@ -8811,6 +9024,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         threading.Thread(target=worker, daemon=True).start()
 
     def run_merge() -> None:
+        if not ensure_can_process("合并"):
+            return
         pdfs = require_pdfs(2)
         if not pdfs:
             return
@@ -8925,6 +9140,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         threading.Thread(target=worker, daemon=True).start()
 
     def run_split() -> None:
+        if not ensure_can_process("拆分"):
+            return
         pdf = current_split_pdf()
         if pdf is None:
             messagebox.showinfo(APP_NAME, "请先添加要拆分的 PDF。")
@@ -9043,6 +9260,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         threading.Thread(target=worker, daemon=True).start()
 
     def open_manual_split_dialog() -> None:
+        if not ensure_can_process("拆分"):
+            return
         pdf = current_split_pdf()
         if pdf is None:
             messagebox.showinfo(APP_NAME, "请先添加要拆分的 PDF。")
@@ -9303,6 +9522,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             add_paths(paths, source="添加")
 
     def run_images_to_pdf() -> None:
+        if not ensure_can_process("转换"):
+            return
         imgs = iter_images()
         if not imgs:
             messagebox.showinfo(APP_NAME, "上方列表中没有图片。")
@@ -9347,6 +9568,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         threading.Thread(target=worker, daemon=True).start()
 
     def run_office_to_pdf() -> None:
+        if not ensure_can_process("转换"):
+            return
         docs = iter_office_docs()
         if not docs:
             messagebox.showinfo(
@@ -9406,6 +9629,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
 
     def apply_page_tools_only() -> None:
         """只做页面整理/页码，不压缩画质。"""
+        if not ensure_can_process("整理"):
+            return
         has_rotate = False
         try:
             has_rotate = int(rotate_var.get() or 0) != 0
@@ -9581,6 +9806,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     def run_primary_action_impl() -> None:
         if busy.get():
             return
+        if not ensure_can_process("执行当前操作"):
+            return
         tab = current_tab_key()
         if tab == "compress":
             start_compress()
@@ -9699,6 +9926,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         start_compress(force_page_tools=True)
 
     def run_service_export() -> None:
+        if not ensure_can_process("电子送达导出"):
+            return
         if not selected_pdfs_or_all():
             messagebox.showinfo(APP_NAME, "请先添加要导出的 PDF。")
             return
@@ -9735,6 +9964,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         )
 
     def run_batch_rename() -> None:
+        if not ensure_can_process("批量编号"):
+            return
         if not files:
             messagebox.showinfo(APP_NAME, "请先添加要编号的文件。")
             return
@@ -9833,7 +10064,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         apply_recipe(data)
         status_var.set("已套用配方。")
         if iter_pdfs() and messagebox.askyesno(APP_NAME, "现在就按该配方处理列表中的 PDF？"):
-            start_compress()
+            if ensure_can_process("按配方处理"):
+                start_compress()
 
     def update_merge_thumb(_event=None) -> None:
         if current_tab_key() != "merge":
@@ -10094,6 +10326,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         return out
 
     def run_enhance_phone_scans() -> None:
+        if not ensure_can_process("整理翻拍件"):
+            return
         paths = selected_scan_sources()
         if not paths:
             messagebox.showinfo(APP_NAME, "请先添加翻拍 PDF 或图片。")
@@ -10322,6 +10556,26 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     extra_busy_buttons.append(order_save_btn)
     refresh_recipe_combo()
     listbox.bind("<<ListboxSelect>>", update_merge_thumb, add="+")
+
+    process_buttons.extend(
+        [
+            start_btn,
+            merge_btn,
+            split_btn,
+            split_manual_btn,
+            images_pdf_btn,
+            office_pdf_btn,
+            tools_apply_btn,
+            service_btn,
+            rename_btn,
+            recipe_apply_btn,
+            enhance_scan_btn,
+        ]
+    )
+    license_btn.configure(command=lambda: show_license_dialog(False))
+    apply_license_controls()
+    if license_state.status != "active":
+        root.after(180, lambda: show_license_dialog(force=True))
 
     if initial_files:
         root.after(50, lambda paths=list(initial_files): add_paths(paths, source="添加"))

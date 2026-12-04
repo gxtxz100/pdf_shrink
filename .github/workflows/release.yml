@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.1.2)"
+        description: "Release tag (e.g. v2.2.0)"
         required: false
-        default: "v2.1.2"
+        default: "v2.2.0"
 
 permissions:
   contents: write
@@ -56,7 +56,7 @@ jobs:
             --clean `
             --onefile `
             --windowed `
-            --name "PDFShrink-Windows-x64" `
+            --name "PDFLvJuanWang-Windows-x64" `
             --icon "assets/icon.ico" `
             --add-data "assets/icon_app.png;assets" `
             --version-file "assets/win_version_info.txt" `
@@ -83,19 +83,50 @@ jobs:
             --exclude-module pydoc_data `
             --exclude-module xmlrpc `
             --exclude-module PIL.ImageQt `
+            --hidden-import license_core `
             pdf_shrink.py
 
       - name: Verify executable exists
         shell: pwsh
         run: |
-          $exe = Get-Item "dist/PDFShrink-Windows-x64.exe"
+          $exe = Get-Item "dist/PDFLvJuanWang-Windows-x64.exe"
+          Write-Host "Built $($exe.Name): $([math]::Round($exe.Length / 1MB, 2)) MB"
+
+      - name: Build Windows license tool .exe
+        shell: pwsh
+        run: |
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --onefile `
+            --windowed `
+            --name "PDFLvJuanWang-LicenseTool-Windows-x64" `
+            --icon "assets/icon.ico" `
+            --hidden-import license_core `
+            --strip `
+            --exclude-module pymupdf `
+            --exclude-module PIL `
+            --exclude-module pytest `
+            --exclude-module matplotlib `
+            --exclude-module numpy `
+            --exclude-module pandas `
+            --exclude-module scipy `
+            license_tool.py
+          $exe = Get-Item "dist/PDFLvJuanWang-LicenseTool-Windows-x64.exe"
           Write-Host "Built $($exe.Name): $([math]::Round($exe.Length / 1MB, 2)) MB"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PDFShrink-Windows-x64
-          path: dist/PDFShrink-Windows-x64.exe
+          name: PDFLvJuanWang-Windows-x64
+          path: dist/PDFLvJuanWang-Windows-x64.exe
+          compression-level: 9
+
+      - name: Upload Windows license tool artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDFLvJuanWang-LicenseTool-Windows-x64
+          path: dist/PDFLvJuanWang-LicenseTool-Windows-x64.exe
           compression-level: 9
 
   build-macos:
@@ -108,12 +139,14 @@ jobs:
             os: macos-15
             arch: arm64
             min_macos: "11.0"
-            dmg_name: PDFShrink-macOS-AppleSilicon-arm64.dmg
+            dmg_name: PDFLvJuanWang-macOS-AppleSilicon-arm64.dmg
+            license_dmg_name: PDFLvJuanWang-LicenseTool-macOS-AppleSilicon-arm64.dmg
           - label: Intel (x86_64)
             os: macos-15-intel
             arch: x86_64
             min_macos: "10.15"
-            dmg_name: PDFShrink-macOS-Intel-x86_64.dmg
+            dmg_name: PDFLvJuanWang-macOS-Intel-x86_64.dmg
+            license_dmg_name: PDFLvJuanWang-LicenseTool-macOS-Intel-x86_64.dmg
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -167,17 +200,17 @@ jobs:
       - name: Build macOS .app (${{ matrix.arch }})
         run: |
           source .venv/bin/activate
-          # .app 显示名仍为 PDF卷王；下载用的 DMG 文件名用 ASCII
+          # .app 显示名仍为 PDF律卷王；下载用的 DMG 文件名用 ASCII
           pyinstaller \
             --noconfirm \
             --clean \
             --onedir \
             --windowed \
-            --name "PDF卷王" \
+            --name "PDF律卷王" \
             --icon "assets/icon.icns" \
             --add-data "assets/icon_app.png:assets" \
             --target-arch "${{ matrix.arch }}" \
-            --osx-bundle-identifier "cn.yinggui.pdfshrink" \
+            --osx-bundle-identifier "cn.yinggui.pdflvjuanwang" \
             --strip \
             --exclude-module pytest \
             --exclude-module unittest \
@@ -199,10 +232,11 @@ jobs:
             --exclude-module pydoc_data \
             --exclude-module xmlrpc \
             --exclude-module PIL.ImageQt \
+            --hidden-import license_core \
             pdf_shrink.py
 
           # 仅剥离动态库符号；切勿 strip 主可执行文件（会破坏 PyInstaller PKG）
-          APP="dist/PDF卷王.app"
+          APP="dist/PDF律卷王.app"
           find "$APP" -type f \( -name "*.so" -o -name "*.dylib" \) -print0 \
             | while IFS= read -r -d '' f; do
                 strip -x "$f" 2>/dev/null || true
@@ -220,7 +254,7 @@ jobs:
           set -euo pipefail
           source .venv/bin/activate
 
-          APP="dist/PDF卷王.app"
+          APP="dist/PDF律卷王.app"
           PLIST="$APP/Contents/Info.plist"
           APP_VER=$(python -c "import pdf_shrink; print(pdf_shrink.APP_VERSION)")
           APP_NAME=$(python -c "import pdf_shrink; print(pdf_shrink.APP_NAME)")
@@ -270,7 +304,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions:0 string docx" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions:1 string doc" "$PLIST" 2>/dev/null || true
 
-          chmod +x "$APP/Contents/MacOS/PDF卷王"
+          chmod +x "$APP/Contents/MacOS/PDF律卷王"
 
           echo "=== Code sign inside-out ==="
           SIGN_IDENTITY="-"
@@ -340,7 +374,7 @@ jobs:
           fi
 
           # 3. 签名主可执行文件与外层 .app 包
-          sign_item "$APP/Contents/MacOS/PDF卷王"
+          sign_item "$APP/Contents/MacOS/PDF律卷王"
           sign_item "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
 
@@ -350,41 +384,41 @@ jobs:
           rm -rf "$STAGE" "$DMG_PATH"
           mkdir -p "$STAGE"
 
-          ditto "$APP" "$STAGE/PDF卷王.app"
+          ditto "$APP" "$STAGE/PDF律卷王.app"
           ln -s /Applications "$STAGE/Applications"
 
           if [[ "$USE_DEVELOPER_ID" -eq 1 && -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
             cat > "$STAGE/使用说明.txt" <<EOF
-          PDF卷王 · 文书减容 v${APP_VER}（广西瀛桂律师事务所专用版）— macOS 安装说明
+          PDF律卷王 · 文书减容 v${APP_VER}（广西瀛桂律师事务所专用版）— macOS 安装说明
           ${APP_COPYRIGHT}
           ================================================================
 
           【安装方式】
-          将「PDF卷王.app」拖入旁边的「Applications（应用程序）」文件夹即可双击使用。
+          将「PDF律卷王.app」拖入旁边的「Applications（应用程序）」文件夹即可双击使用。
           本安装包已通过 Apple Developer ID 正式签名与公证。
 
           【重要提示：如需转发给同事或存入百度网盘同步空间】
-          请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF卷王.app」放进
+          请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF律卷王.app」放进
           百度网盘同步空间、微信文件夹或 Windows 电脑中转（网盘/Windows 会丢失 macOS 应用
           内部的符号链接与可执行权限，导致应用损坏无法打开）。
           EOF
           else
             cat > "$STAGE/首次打开说明.txt" <<EOF
-          PDF卷王 · 文书减容 v${APP_VER}（广西瀛桂律师事务所专用版）— macOS 安装与首次打开说明
+          PDF律卷王 · 文书减容 v${APP_VER}（广西瀛桂律师事务所专用版）— macOS 安装与首次打开说明
           ${APP_COPYRIGHT}
           ================================================================
 
           【安装方式】
-          将「PDF卷王.app」拖入旁边的「Applications（应用程序）」文件夹即可完成安装。
+          将「PDF律卷王.app」拖入旁边的「Applications（应用程序）」文件夹即可完成安装。
 
           【重要提示：如需转发给同事或存入百度网盘同步空间】
-          请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF卷王.app」放进
+          请直接保存或转发本 .dmg 安装镜像单文件，切勿把拖出来后的「PDF律卷王.app」放进
           百度网盘同步空间、微信文件夹或 Windows 电脑中转（网盘/Windows 会丢失 macOS 应用
           内部的符号链接与可执行权限，导致应用彻底损坏无法打开）。
 
           【首次打开提示处理（适用于 macOS 15 Sequoia / macOS 26 及以上）】
           如未经过 Apple 在线公证，首次双击可能弹出：
-          “Apple 无法验证‘PDF卷王’不包含可能损害你 Mac 或危及隐私的恶意软件”
+          “Apple 无法验证‘PDF律卷王’不包含可能损害你 Mac 或危及隐私的恶意软件”
           （注意：macOS 15 起苹果已移除“右键 → 打开”绕过方式）
 
           请按以下步骤操作（仅首次需要，之后永久直接双击打开）：
@@ -394,13 +428,13 @@ jobs:
             4. 输入开机密码或验证指纹即可打开。
 
           【备选：终端一行命令放行】
-            xattr -dr com.apple.quarantine "/Applications/PDF卷王.app"
+            xattr -dr com.apple.quarantine "/Applications/PDF律卷王.app"
           EOF
           fi
 
           for attempt in 1 2 3; do
             if hdiutil create \
-              -volname "PDF卷王" \
+              -volname "PDF律卷王" \
               -srcfolder "$STAGE" \
               -ov \
               -fs HFS+ \
@@ -456,8 +490,8 @@ jobs:
           mkdir -p "$MOUNT_DIR"
           hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" "$DMG_PATH"
 
-          MOUNTED_APP="$MOUNT_DIR/PDF卷王.app"
-          test -x "$MOUNTED_APP/Contents/MacOS/PDF卷王"
+          MOUNTED_APP="$MOUNT_DIR/PDF律卷王.app"
+          test -x "$MOUNTED_APP/Contents/MacOS/PDF律卷王"
           SYMLINK_COUNT=$(find "$MOUNTED_APP" -type l | wc -l | tr -d ' ')
           echo "Symlinks preserved in mounted DMG: $SYMLINK_COUNT"
           test "$SYMLINK_COUNT" -gt 0
@@ -484,7 +518,17 @@ jobs:
           print(f"Verified {checked} Mach-O binaries match arch={expected}")
           ' "$MOUNTED_APP" "${{ matrix.arch }}"
 
-          "$MOUNTED_APP/Contents/MacOS/PDF卷王" --version
+          "$MOUNTED_APP/Contents/MacOS/PDF律卷王" --version
+
+          # 端到端压缩前：在本机写入临时授权（与打包程序共用 ~/.pdf_shrink_license.json）
+          source .venv/bin/activate
+          python -c "
+          from license_core import activate_license, make_license_code
+          code = make_license_code('CIBUILD')
+          st = activate_license(code, 'CI Runner')
+          assert st.can_process, st
+          print('CI license OK:', st.banner)
+          "
 
           python -c '
           import io, pathlib, subprocess, tempfile
@@ -503,7 +547,7 @@ jobs:
           doc.save(src)
           doc.close()
 
-          exe = "/tmp/verify_dmg/PDF卷王.app/Contents/MacOS/PDF卷王"
+          exe = "/tmp/verify_dmg/PDF律卷王.app/Contents/MacOS/PDF律卷王"
           subprocess.run([exe, str(src), "-o", str(out), "-p", "high"], check=True)
           assert out.is_file() and out.stat().st_size < src.stat().st_size
           print("DMG end-to-end compression OK:", src.stat().st_size, "->", out.stat().st_size)
@@ -516,6 +560,65 @@ jobs:
         with:
           name: ${{ matrix.dmg_name }}
           path: dist/${{ matrix.dmg_name }}
+          compression-level: 9
+
+      - name: Build macOS license tool .app and .dmg
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          pyinstaller \
+            --noconfirm \
+            --clean \
+            --onedir \
+            --windowed \
+            --name "PDF律卷王发码" \
+            --icon "assets/icon.icns" \
+            --target-arch "${{ matrix.arch }}" \
+            --osx-bundle-identifier "cn.yinggui.pdflvjuanwang.licensetool" \
+            --hidden-import license_core \
+            --exclude-module pymupdf \
+            --exclude-module PIL \
+            --exclude-module pytest \
+            --exclude-module matplotlib \
+            --exclude-module numpy \
+            license_tool.py
+
+          APP="dist/PDF律卷王发码.app"
+          find "$APP" -type f \( -name "*.so" -o -name "*.dylib" \) -print0 \
+            | while IFS= read -r -d '' f; do strip -x "$f" 2>/dev/null || true; done
+          /usr/libexec/PlistBuddy -c "Set :CFBundleName PDF律卷王发码" "$APP/Contents/Info.plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName PDF律卷王发码" "$APP/Contents/Info.plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion ${{ matrix.min_macos }}" "$APP/Contents/Info.plist" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string ${{ matrix.min_macos }}" "$APP/Contents/Info.plist"
+          chmod +x "$APP/Contents/MacOS/PDF律卷王发码"
+          codesign --force --deep --sign - "$APP"
+
+          STAGE="dist/license_dmg_stage"
+          DMG_PATH="dist/${{ matrix.license_dmg_name }}"
+          rm -rf "$STAGE" "$DMG_PATH"
+          mkdir -p "$STAGE"
+          ditto "$APP" "$STAGE/PDF律卷王发码.app"
+          ln -s /Applications "$STAGE/Applications"
+          cat > "$STAGE/说明.txt" <<'EOF'
+          PDF律卷王 · 发码工具（管理员专用）
+          请勿随主程序分发给律师。将本 App 拖入「应用程序」后即可发码。
+          EOF
+          hdiutil create \
+            -volname "PDF律卷王发码" \
+            -srcfolder "$STAGE" \
+            -ov \
+            -fs HFS+ \
+            -format UDZO \
+            -imagekey zlib-level=9 \
+            "$DMG_PATH"
+          ls -lh "$DMG_PATH"
+          test -x "$STAGE/PDF律卷王发码.app/Contents/MacOS/PDF律卷王发码"
+
+      - name: Upload macOS license tool artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.license_dmg_name }}
+          path: dist/${{ matrix.license_dmg_name }}
           compression-level: 9
 
   release:
@@ -538,7 +641,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="${{ github.event.inputs.tag || 'v2.1.2' }}"
+            TAG="${{ github.event.inputs.tag || 'v2.2.0' }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -546,33 +649,47 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
-          name: "PDF卷王 · 文书减容 ${{ steps.tag.outputs.tag }}（广西瀛桂律师事务所专用版）"
+          name: "PDF律卷王 · 文书减容 ${{ steps.tag.outputs.tag }}（广西瀛桂律师事务所专用版）"
           body: |
-            ## PDF卷王 · 文书减容 ${{ steps.tag.outputs.tag }} — 广西瀛桂律师事务所专用版
+            ## PDF律卷王 · 文书减容 ${{ steps.tag.outputs.tag }} — 广西瀛桂律师事务所专用版
 
             轻量、高清晰度 PDF 全能桌面工具，开箱即用，支持拖入 PDF、图片、Word/Excel/PPT 或文件夹；未指定输出目录时默认输出到源文件所在目录。
 
             > **版权声明**：Copyright © 2026 唐学智 版权所有（保留所有权利）。
 
-            ### 本版本主要亮点（v2.1.2）
+            ### 本版本主要亮点（v2.2.0）
 
-            - **安装包瘦身**：排除无关依赖、strip 符号；下载文件名改为 ASCII，避免中文名在 GitHub 上乱码
-            - **一键整理翻拍件 / OCR 安装向导 / 跨平台手机传入收件夹**（承继 2.1.1）
+            - **产品更名**：应用显示名为 **PDF律卷王**（下载文件名 `PDFLvJuanWang-*`）
+            - **一人一码授权**：本地激活、绑定本机；默认试用至 **2027-03-01**；到期后可浏览不可处理
+            - **发码工具三端安装包**：管理员专用 `PDFLvJuanWang-LicenseTool-*`（图形界面单人/批量 CSV）
+            - **一键整理翻拍件 / OCR 安装向导 / 手机传入收件夹**（承继 2.1.x）
             - **精准脱敏、骑缝与旋转页修复**（承继 1.9+）
 
-            ### 下载对应版本
+            ### 主程序下载（律师使用）
 
             | 系统 / 芯片 | 下载文件 | 安装与使用方式 |
             |------------|----------|----------|
-            | **Windows (64位)** | `PDFShrink-Windows-x64.exe` | 下载后直接双击运行 |
-            | **macOS Apple 芯片（M1/M2/M3/M4）** | `PDFShrink-macOS-AppleSilicon-arm64.dmg` | 双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」 |
-            | **macOS Intel 芯片** | `PDFShrink-macOS-Intel-x86_64.dmg` | 双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」 |
+            | **Windows (64位)** | `PDFLvJuanWang-Windows-x64.exe` | 下载后直接双击运行 |
+            | **macOS Apple 芯片（M1/M2/M3/M4）** | `PDFLvJuanWang-macOS-AppleSilicon-arm64.dmg` | 双击 `.dmg`，将 `PDF律卷王.app` 拖入「应用程序」 |
+            | **macOS Intel 芯片** | `PDFLvJuanWang-macOS-Intel-x86_64.dmg` | 双击 `.dmg`，将 `PDF律卷王.app` 拖入「应用程序」 |
+
+            ### 发码工具下载（仅管理员，勿发给律师）
+
+            | 系统 / 芯片 | 下载文件 |
+            |------------|----------|
+            | **Windows (64位)** | `PDFLvJuanWang-LicenseTool-Windows-x64.exe` |
+            | **macOS Apple 芯片** | `PDFLvJuanWang-LicenseTool-macOS-AppleSilicon-arm64.dmg` |
+            | **macOS Intel 芯片** | `PDFLvJuanWang-LicenseTool-macOS-Intel-x86_64.dmg` |
 
             ### macOS 重要使用说明
 
-            1. **已通过 Apple 官方签名与公证**：直接双击 `.dmg`，将 `PDF卷王.app` 拖入「应用程序」即可双击运行，无需额外放行设置。
-            2. **转发或存入网盘请直接传 `.dmg` 单文件**：切勿把安装好的 `PDF卷王.app` 放进百度网盘同步空间、微信文件夹或经 Windows 中转，否则会丢失 macOS 应用内部的符号链接和可执行权限，导致应用损坏无法打开。
+            1. **主程序已通过 Apple 官方签名与公证**：直接双击 `.dmg`，将 `PDF律卷王.app` 拖入「应用程序」即可双击运行。
+            2. **转发或存入网盘请直接传 `.dmg` 单文件**：切勿把安装好的 `.app` 放进百度网盘同步空间、微信文件夹或经 Windows 中转。
+            3. **发码工具为管理员专用**，请勿随主程序分发给律师。
           files: |
-            release-files/PDFShrink-Windows-x64.exe
-            release-files/PDFShrink-macOS-AppleSilicon-arm64.dmg
-            release-files/PDFShrink-macOS-Intel-x86_64.dmg
+            release-files/PDFLvJuanWang-Windows-x64.exe
+            release-files/PDFLvJuanWang-macOS-AppleSilicon-arm64.dmg
+            release-files/PDFLvJuanWang-macOS-Intel-x86_64.dmg
+            release-files/PDFLvJuanWang-LicenseTool-Windows-x64.exe
+            release-files/PDFLvJuanWang-LicenseTool-macOS-AppleSilicon-arm64.dmg
+            release-files/PDFLvJuanWang-LicenseTool-macOS-Intel-x86_64.dmg
