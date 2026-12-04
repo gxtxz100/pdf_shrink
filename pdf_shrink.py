@@ -64,7 +64,7 @@ _PIL_BICUBIC = getattr(getattr(Image, "Resampling", Image), "BICUBIC", Image.BIC
 
 APP_NAME = "PDF律卷王 · 文书减容"
 APP_BUNDLE_NAME = "PDF律卷王"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 APP_EDITION = "广西瀛桂律师事务所专用版"
 APP_AUTHOR = "唐学智"
 APP_COPYRIGHT = "Copyright © 2026 唐学智 版权所有"
@@ -2414,6 +2414,14 @@ def _install_macos_dnd(
             ctypes.c_char_p,
         ]
         objc.class_addMethod.restype = ctypes.c_bool
+        # 新版 Tk 的 TKContentView 可能已从 NSView 继承拖放方法；add 失败时必须 replace
+        objc.class_replaceMethod.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+        ]
+        objc.class_replaceMethod.restype = ctypes.c_void_p
 
         send_p = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
             ("objc_msgSend", objc)
@@ -2621,42 +2629,20 @@ def _install_macos_dnd(
                 [cb_entered, cb_updated, cb_exited, cb_ended, cb_prepare, cb_perform]
             )
 
-            objc.class_addMethod(
-                TKContentView,
-                sel(b"draggingEntered:"),
-                ctypes.cast(cb_entered, ctypes.c_void_p),
-                b"Q@:@",
-            )
-            objc.class_addMethod(
-                TKContentView,
-                sel(b"draggingUpdated:"),
-                ctypes.cast(cb_updated, ctypes.c_void_p),
-                b"Q@:@",
-            )
-            objc.class_addMethod(
-                TKContentView,
-                sel(b"draggingExited:"),
-                ctypes.cast(cb_exited, ctypes.c_void_p),
-                b"v@:@",
-            )
-            objc.class_addMethod(
-                TKContentView,
-                sel(b"draggingEnded:"),
-                ctypes.cast(cb_ended, ctypes.c_void_p),
-                b"v@:@",
-            )
-            objc.class_addMethod(
-                TKContentView,
-                sel(b"prepareForDragOperation:"),
-                ctypes.cast(cb_prepare, ctypes.c_void_p),
-                b"B@:@",
-            )
-            objc.class_addMethod(
-                TKContentView,
-                sel(b"performDragOperation:"),
-                ctypes.cast(cb_perform, ctypes.c_void_p),
-                b"B@:@",
-            )
+            def _install_method(selector: bytes, imp, types: bytes) -> None:
+                sel_ptr = sel(selector)
+                imp_ptr = ctypes.cast(imp, ctypes.c_void_p)
+                # 优先 add；若方法已在本类存在则 replace，确保覆盖 NSView 默认「拒绝拖放」
+                if not objc.class_addMethod(TKContentView, sel_ptr, imp_ptr, types):
+                    objc.class_replaceMethod(TKContentView, sel_ptr, imp_ptr, types)
+
+            # 拖放操作返回 NSUInteger → Q；BOOL 在 ObjC 编码里是 c（signed char）
+            _install_method(b"draggingEntered:", cb_entered, b"Q@:@")
+            _install_method(b"draggingUpdated:", cb_updated, b"Q@:@")
+            _install_method(b"draggingExited:", cb_exited, b"v@:@")
+            _install_method(b"draggingEnded:", cb_ended, b"v@:@")
+            _install_method(b"prepareForDragOperation:", cb_prepare, b"c@:@")
+            _install_method(b"performDragOperation:", cb_perform, b"c@:@")
             _MACOS_DND_INSTALLED = True
 
         # 找到当前 Tk 窗口对应的 TKContentView 并注册拖放类型
@@ -2668,15 +2654,30 @@ def _install_macos_dnd(
         wins = send_p(app, sel(b"windows"))
         win_count = send_l(wins, sel(b"count")) if wins else 0
 
+        def _find_tk_content_view(view: int) -> Optional[int]:
+            if not view:
+                return None
+            try:
+                name = objc.object_getClassName(view) or b""
+                if name == b"TKContentView":
+                    return view
+                subs = send_p(view, sel(b"subviews"))
+                count = send_l(subs, sel(b"count")) if subs else 0
+                for j in range(count):
+                    hit = _find_tk_content_view(send_p_l(subs, sel(b"objectAtIndex:"), j))
+                    if hit:
+                        return hit
+            except Exception:
+                return None
+            return None
+
         target_title = root.title()
         target_cv = None
         fallback_cv = None
         for i in range(win_count):
             win = send_p_l(wins, sel(b"objectAtIndex:"), i)
-            cv = send_p(win, sel(b"contentView"))
+            cv = _find_tk_content_view(send_p(win, sel(b"contentView")))
             if not cv:
-                continue
-            if objc.object_getClassName(cv) != b"TKContentView":
                 continue
             if fallback_cv is None:
                 fallback_cv = cv
@@ -2694,6 +2695,7 @@ def _install_macos_dnd(
         types_arr = send_p(NSMutableArray, sel(b"array"))
         send_v_p(types_arr, sel(b"addObject:"), file_url_type)
         send_v_p(types_arr, sel(b"addObject:"), nsstr("NSFilenamesPboardType"))
+        send_v_p(types_arr, sel(b"addObject:"), nsstr("public.file-url"))
         send_v_p(cv, sel(b"registerForDraggedTypes:"), types_arr)
 
         event_queue: queue.SimpleQueue[tuple[str, object]] = queue.SimpleQueue()
@@ -8206,6 +8208,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                     parent=dlg,
                 )
                 dlg.destroy()
+                reinstall_macos_dnd()
             elif st.status == "expired":
                 messagebox.showwarning(
                     APP_NAME,
@@ -8219,6 +8222,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             refresh_license_state()
             apply_license_controls()
             dlg.destroy()
+            reinstall_macos_dnd()
 
         ttk.Button(btn_row, text="激活并绑定本机", command=do_activate).pack(
             side=tk.RIGHT
@@ -10170,15 +10174,33 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
 
     refresh_list()
 
-    # 启用拖放
-    dnd_ok = False
+    # 启用拖放（macOS 在授权弹窗关闭后再补注册一次，避免被模态框打断）
+    dnd_state = {"ok": False}
+
+    def reinstall_macos_dnd() -> None:
+        if sys.platform != "darwin":
+            return
+        try:
+            ok = _install_macos_dnd(
+                root,
+                on_drop=on_drop_paths,
+                on_drag_enter=on_drag_enter,
+                on_drag_leave=on_drag_leave,
+            )
+            dnd_state["ok"] = bool(ok)
+            if ok:
+                empty_hint.configure(
+                    text="全部进入同一列表（带类型标记），拖入后可选「接下来想做什么」"
+                )
+            else:
+                empty_hint.configure(
+                    text="请点击下方「添加文件」或「添加文件夹」添加 PDF"
+                )
+        except Exception:
+            dnd_state["ok"] = False
+
     if sys.platform == "darwin":
-        dnd_ok = _install_macos_dnd(
-            root,
-            on_drop=on_drop_paths,
-            on_drag_enter=on_drag_enter,
-            on_drag_leave=on_drag_leave,
-        )
+        reinstall_macos_dnd()
     elif tkdnd_mod is not None:
         try:
             root.drop_target_register(tkdnd_mod.DND_FILES)  # type: ignore[attr-defined]
@@ -10188,11 +10210,15 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             )
             root.dnd_bind("<<DropEnter>>", lambda _e: on_drag_enter())  # type: ignore[attr-defined]
             root.dnd_bind("<<DropLeave>>", lambda _e: on_drag_leave())  # type: ignore[attr-defined]
-            dnd_ok = True
+            dnd_state["ok"] = True
         except Exception:
-            dnd_ok = False
+            dnd_state["ok"] = False
 
-    if not dnd_ok:
+    if not dnd_state["ok"] and sys.platform != "darwin":
+        empty_hint.configure(
+            text="请点击下方「添加文件」或「添加文件夹」添加 PDF"
+        )
+    elif sys.platform == "darwin" and not dnd_state["ok"]:
         empty_hint.configure(
             text="请点击下方「添加文件」或「添加文件夹」添加 PDF"
         )

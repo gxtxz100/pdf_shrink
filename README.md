@@ -84,6 +84,11 @@ python3 scripts/gen_license.py --batch lawyers.csv --out codes.csv --expiry 2027
 
 ## 更新说明
 
+### v2.2.1（2026-12-04）
+
+- **修复 Windows 无法启动**：CI 打包去掉 `--strip`（会损坏 `python312.dll`，报错 Failed to load Python DLL / 内存位置访问无效），改为 `--noupx`
+- **修复 macOS 窗口内拖入文件失效**：拖放回调改为 `add`+`replace` 可靠覆盖；授权弹窗关闭后重新注册拖放类型
+
 ### v2.2.0（2026-12-04）
 
 - **产品更名**：应用显示名改为 **PDF律卷王**（安装包 ASCII 文件名 `PDFLvJuanWang-*`）

@@ -21,7 +21,7 @@ from license_core import (
 )
 
 TOOL_NAME = "PDF律卷王 · 发码工具"
-TOOL_VERSION = "2.2.0"
+TOOL_VERSION = "2.2.1"
 TOOL_NOTE = "仅供律所管理员使用；请勿发给律师同事。"
 
 

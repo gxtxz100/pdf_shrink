@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.2.0)"
+        description: "Release tag (e.g. v2.2.1)"
         required: false
-        default: "v2.2.0"
+        default: "v2.2.1"
 
 permissions:
   contents: write
@@ -62,7 +62,7 @@ jobs:
             --version-file "assets/win_version_info.txt" `
             --hidden-import tkinterdnd2 `
             --collect-submodules tkinterdnd2 `
-            --strip `
+            --noupx `
             --exclude-module pytest `
             --exclude-module unittest `
             --exclude-module pydoc `
@@ -103,7 +103,7 @@ jobs:
             --name "PDFLvJuanWang-LicenseTool-Windows-x64" `
             --icon "assets/icon.ico" `
             --hidden-import license_core `
-            --strip `
+            --noupx `
             --exclude-module pymupdf `
             --exclude-module PIL `
             --exclude-module pytest `
@@ -649,7 +649,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="${{ github.event.inputs.tag || 'v2.2.0' }}"
+            TAG="${{ github.event.inputs.tag || 'v2.2.1' }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -665,13 +665,11 @@ jobs:
 
             > **版权声明**：Copyright © 2026 唐学智 版权所有（保留所有权利）。
 
-            ### 本版本主要亮点（v2.2.0）
+            ### 本版本主要亮点（v2.2.1）
 
-            - **产品更名**：应用显示名为 **PDF律卷王**（下载文件名 `PDFLvJuanWang-*`）
-            - **一人一码授权**：本地激活、绑定本机；默认试用至 **2027-03-01**；到期后可浏览不可处理
-            - **发码工具三端安装包**：管理员专用 `PDFLvJuanWang-LicenseTool-*`（图形界面单人/批量 CSV）
-            - **一键整理翻拍件 / OCR 安装向导 / 手机传入收件夹**（承继 2.1.x）
-            - **精准脱敏、骑缝与旋转页修复**（承继 1.9+）
+            - **修复 Windows 无法启动**：去掉会损坏 `python312.dll` 的 `--strip`，改用 `--noupx`
+            - **修复 macOS 窗口内拖入文件**：拖放方法改为可靠覆盖注册，授权弹窗关闭后重新挂载拖放
+            - 承继 2.2.0：产品更名 PDF律卷王、一人一码授权、发码工具三端包
 
             ### 主程序下载（律师使用）
 
