@@ -449,7 +449,15 @@ jobs:
           done
 
           if [[ "$USE_DEVELOPER_ID" -eq 1 ]]; then
-            codesign --force --timestamp --keychain "$TEMP_KEYCHAIN" --sign "$SIGN_IDENTITY" "$DMG_PATH"
+            # Apple 时间戳服务偶发不可达，重试若干次
+            for ts_attempt in 1 2 3 4 5; do
+              if codesign --force --timestamp --keychain "$TEMP_KEYCHAIN" --sign "$SIGN_IDENTITY" "$DMG_PATH"; then
+                break
+              fi
+              echo "DMG codesign/timestamp attempt $ts_attempt failed, retrying in 8s..."
+              sleep 8
+              [[ $ts_attempt -eq 5 ]] && exit 1
+            done
             APPLE_ID_CLEAN=$(printf '%s' "${APPLE_ID:-}" | tr -d '[:space:]')
             APPLE_TEAM_ID_CLEAN=$(printf '%s' "${APPLE_TEAM_ID:-}" | tr -d '[:space:]')
             APPLE_PW_CLEAN=$(printf '%s' "${APPLE_APP_SPECIFIC_PASSWORD:-}" | tr -d '[:space:]')
