@@ -27,6 +27,7 @@ import threading
 import time
 import traceback
 import webbrowser
+from urllib.parse import unquote, urlparse
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -52,7 +53,7 @@ except ImportError:
     sys.exit(1)
 
 try:
-    from PIL import Image, ImageDraw, ImageEnhance, ImageOps
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageMath, ImageOps
 except ImportError:
     print("缺少依赖 Pillow，请先执行: pip install -r requirements.txt")
     sys.exit(1)
@@ -60,11 +61,82 @@ except ImportError:
 # Pillow 9 用 Image.BILINEAR；10+ 用 Image.Resampling.BILINEAR
 _PIL_BILINEAR = getattr(getattr(Image, "Resampling", Image), "BILINEAR", Image.BILINEAR)
 _PIL_BICUBIC = getattr(getattr(Image, "Resampling", Image), "BICUBIC", Image.BICUBIC)
+_PIL_PERSPECTIVE = getattr(
+    getattr(Image, "Transform", Image), "PERSPECTIVE", Image.PERSPECTIVE
+)
+_PIL_ROTATE_90 = getattr(getattr(Image, "Transpose", Image), "ROTATE_90", None)
+_PIL_ROTATE_270 = getattr(getattr(Image, "Transpose", Image), "ROTATE_270", None)
+
+# 翻拍整理效果。智能增强对标扫描全能王「增强并锐化 + 去阴影」，并保留印章颜色。
+SCAN_LOOK_CHOICES: tuple[tuple[str, str], ...] = (
+    ("magic", "智能增强"),
+    ("bright", "增亮"),
+    ("bw", "黑白"),
+    ("gray", "省墨"),
+    ("geom", "只校正"),
+)
+
+
+@dataclass
+class ScanTune:
+    """翻拍整理的手工参数。
+
+    crop 为原图比例 (左, 上, 右, 下)，None 表示按纸色自动裁。
+    quad 为四角比例，顺序左上、右上、右下、左下。有 quad 时按四角拉正，斜拍也能贴边。
+    """
+
+    crop: Optional[tuple[float, float, float, float]] = None
+    quad: Optional[
+        tuple[
+            tuple[float, float],
+            tuple[float, float],
+            tuple[float, float],
+            tuple[float, float],
+        ]
+    ] = None
+    whiten: int = 86
+    lines: int = 80
+    crease: int = 72
+    sharp: int = 40
+    turns: int = 0
+
+    def clamped(self) -> "ScanTune":
+        def pct(value: object) -> int:
+            try:
+                num = int(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                num = 0
+            return max(0, min(100, num))
+
+        crop = self.crop
+        if crop is not None and len(crop) == 4:
+            left, top, right, bottom = (float(v) for v in crop)
+            left = min(max(0.0, left), 0.85)
+            top = min(max(0.0, top), 0.85)
+            right = min(max(left + 0.12, right), 1.0)
+            bottom = min(max(top + 0.12, bottom), 1.0)
+            crop = (left, top, right, bottom)
+        else:
+            crop = None
+        quad = _normalize_quad(self.quad)
+        try:
+            turns = int(self.turns) % 4
+        except (TypeError, ValueError):
+            turns = 0
+        return ScanTune(
+            crop=crop,
+            quad=quad,
+            whiten=pct(self.whiten),
+            lines=pct(self.lines),
+            crease=pct(self.crease),
+            sharp=pct(self.sharp),
+            turns=turns,
+        )
 
 
 APP_NAME = "PDF律卷王 · 文书减容"
 APP_BUNDLE_NAME = "PDF律卷王"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.3.1"
 APP_EDITION = "广西瀛桂律师事务所专用版"
 APP_AUTHOR = "唐学智"
 APP_COPYRIGHT = "Copyright © 2026 唐学智 版权所有"
@@ -112,7 +184,18 @@ def activate_license(code: str, user_name: str = "") -> LicenseState:
     return _activate_license_core(code, user_name=user_name, app_version=APP_VERSION)
 
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
+IMAGE_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".tif",
+    ".tiff",
+    ".bmp",
+    ".gif",
+    ".heic",
+    ".heif",
+}
 OFFICE_EXTENSIONS = {
     ".doc",
     ".docx",
@@ -136,6 +219,105 @@ KIND_LABELS = {
     KIND_OFFICE: "文档",
     KIND_OTHER: "文件",
 }
+
+_HEIF_BRANDS = {
+    b"heic",
+    b"heix",
+    b"hevc",
+    b"hevx",
+    b"heim",
+    b"heis",
+    b"mif1",
+    b"msf1",
+    b"avif",
+}
+_heif_opener_ready: dict[str, bool] = {"tried": False, "ok": False}
+
+
+def _file_is_heif(path: Path) -> bool:
+    """扩展名常被写成 .jpeg，但内容仍是 iPhone 的 HEIC。"""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(16)
+    except OSError:
+        return False
+    return len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in _HEIF_BRANDS
+
+
+def _ensure_heif_opener() -> bool:
+    if _heif_opener_ready["tried"]:
+        return _heif_opener_ready["ok"]
+    _heif_opener_ready["tried"] = True
+    try:
+        import pillow_heif
+
+        pillow_heif.register_heif_opener()
+        _heif_opener_ready["ok"] = True
+    except Exception:
+        _heif_opener_ready["ok"] = False
+    return _heif_opener_ready["ok"]
+
+
+def _oriented_copy(image: Image.Image) -> Image.Image:
+    try:
+        oriented = ImageOps.exif_transpose(image)
+    except Exception:
+        oriented = image
+    if oriented is None:
+        oriented = image
+    return oriented.copy()
+
+
+def _open_image_via_sips(path: Path) -> Image.Image:
+    sips = shutil.which("sips") or "/usr/bin/sips"
+    if not Path(sips).is_file():
+        raise ValueError(f"无法读取 {path.name}：系统里没有 sips，不能解码 HEIC。")
+    with tempfile.TemporaryDirectory(prefix="pdf_shrink_heif_") as folder:
+        dest = Path(folder) / "decoded.jpg"
+        proc = subprocess.run(
+            [sips, "-s", "format", "jpeg", str(path), "--out", str(dest)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0 or not dest.is_file() or dest.stat().st_size < 32:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            tail = detail[-1] if detail else "sips 转换失败"
+            raise ValueError(f"无法读取 {path.name}：{tail}")
+        with Image.open(dest) as image:
+            image.load()
+            return _oriented_copy(image)
+
+
+def open_user_image(path: str | Path) -> Image.Image:
+    """打开用户图片。文件名是 .jpeg、内容是 HEIC 时也能读。"""
+    src = Path(path)
+    heif = _file_is_heif(src)
+    if heif:
+        _ensure_heif_opener()
+    try:
+        with Image.open(src) as image:
+            image.load()
+            return _oriented_copy(image)
+    except Exception as exc:
+        unidentified = type(exc).__name__ == "UnidentifiedImageError" or (
+            "cannot identify image file" in str(exc)
+        )
+        if not heif and not unidentified:
+            raise
+        if sys.platform == "darwin":
+            try:
+                return _open_image_via_sips(src)
+            except Exception as sips_exc:
+                if heif:
+                    raise sips_exc from exc
+        if heif:
+            raise ValueError(
+                f"{src.name} 是 HEIC 照片，当前环境读不了。"
+                "请在手机相册用「最兼容」导出 JPEG。"
+            ) from exc
+        raise
+
 
 # 仅 Microsoft Word 自动化较稳妥的格式；Excel/PPT/ODT 等优先依赖 LibreOffice
 WORD_AUTOMATION_EXTENSIONS = {".doc", ".docx", ".rtf"}
@@ -1817,8 +1999,9 @@ def images_to_pdf(
             progress(i / max(total, 1), f"加入图片 {path.name}")
         if path.suffix.lower() not in IMAGE_EXTENSIONS:
             raise ValueError(f"不支持的图片格式: {path.name}")
-        with Image.open(path) as opened:
-            img = opened.convert("RGB") if opened.mode != "RGB" else opened.copy()
+        img = open_user_image(path)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
         slices = _slice_long_image(img) if split_long else [img]
         for piece in slices:
             pieces.append((piece.copy() if piece is img else piece, "a4" if len(slices) > 1 else "native"))
@@ -2498,6 +2681,44 @@ def _install_macos_dnd(
             except Exception:
                 return False
 
+        def _pb_type_names(pb: int) -> list[str]:
+            names: list[str] = []
+            try:
+                types = send_p(pb, sel(b"types"))
+                count = send_l(types, sel(b"count")) if types else 0
+                for i in range(count):
+                    item = send_p_l(types, sel(b"objectAtIndex:"), i)
+                    raw = send_s(item, sel(b"UTF8String")) if item else None
+                    if raw:
+                        names.append(raw.decode("utf-8", errors="ignore"))
+            except Exception:
+                return names
+            return names
+
+        def _pb_accepts_file_drag(pb: int) -> bool:
+            """
+            鼠标拖放在 draggingEntered 时就能读到文件 URL。
+            触控板拖放经常只先放上类型（含 promised-file-url），路径要到松手才写上。
+            这时若返回拒绝，系统不会再调用 performDragOperation。
+            """
+            if not pb:
+                return False
+            if _pb_has_files(pb):
+                return True
+            names = [name.lower() for name in _pb_type_names(pb)]
+            if not names:
+                return True
+            plain = (
+                "public.utf8-plain-text",
+                "public.utf16-plain-text",
+                "public.rtf",
+                "nstextpboardtype",
+                "nsstringpboardtype",
+            )
+            if all(any(mark in name for mark in plain) for name in names):
+                return False
+            return True
+
         def _extract_paths(sender: int) -> list[str]:
             paths: list[str] = []
             try:
@@ -2523,6 +2744,25 @@ def _install_macos_dnd(
                             if raw:
                                 paths.append(raw.decode("utf-8", errors="surrogateescape"))
 
+                if not paths:
+                    for type_name in (
+                        "public.file-url",
+                        "com.apple.pasteboard.promised-file-url",
+                        "text/uri-list",
+                    ):
+                        text_ns = send_p_p(pb, sel(b"stringForType:"), nsstr(type_name))
+                        raw = send_s(text_ns, sel(b"UTF8String")) if text_ns else None
+                        if not raw:
+                            continue
+                        text = raw.decode("utf-8", errors="surrogateescape").strip()
+                        for line in text.splitlines():
+                            line = line.strip()
+                            if line.startswith("file://"):
+                                paths.append(unquote(urlparse(line).path))
+                            elif line.startswith("/"):
+                                paths.append(line)
+                    if paths:
+                        return paths
                 if not paths:
                     legacy = send_p_p(
                         pb, sel(b"propertyListForType:"), nsstr("NSFilenamesPboardType")
@@ -2559,7 +2799,7 @@ def _install_macos_dnd(
                     if not handler:
                         return 0
                     pb = send_p(sender, sel(b"draggingPasteboard"))
-                    valid = _pb_has_files(pb)
+                    valid = _pb_accepts_file_drag(pb)
                     handler["drag_valid"] = valid
                     if not valid:
                         return 0
@@ -2575,7 +2815,11 @@ def _install_macos_dnd(
                     handler = _MACOS_DND_HANDLERS.get(int(self_ptr or 0))
                     if not handler:
                         return 0
-                    return 1 if handler.get("drag_valid") else 0
+                    # 触控板拖进来时，文件 URL 可能比 entered 晚一拍才出现
+                    pb = send_p(sender, sel(b"draggingPasteboard"))
+                    valid = _pb_accepts_file_drag(pb)
+                    handler["drag_valid"] = valid
+                    return 1 if valid else 0
                 except Exception:
                     return 0
 
@@ -2597,10 +2841,15 @@ def _install_macos_dnd(
                 except Exception:
                     pass
 
-            def _prepare_drag(self_ptr, _cmd, _sender):
+            def _prepare_drag(self_ptr, _cmd, sender):
                 try:
                     handler = _MACOS_DND_HANDLERS.get(int(self_ptr or 0))
-                    return bool(handler and handler.get("drag_valid"))
+                    if not handler:
+                        return False
+                    pb = send_p(sender, sel(b"draggingPasteboard"))
+                    valid = _pb_accepts_file_drag(pb) or bool(_extract_paths(sender))
+                    handler["drag_valid"] = valid
+                    return bool(valid)
                 except Exception:
                     return False
 
@@ -2696,6 +2945,10 @@ def _install_macos_dnd(
         send_v_p(types_arr, sel(b"addObject:"), file_url_type)
         send_v_p(types_arr, sel(b"addObject:"), nsstr("NSFilenamesPboardType"))
         send_v_p(types_arr, sel(b"addObject:"), nsstr("public.file-url"))
+        # 触控板从访达拖文件时，松手前往往只有 promised file URL
+        send_v_p(types_arr, sel(b"addObject:"), nsstr("com.apple.pasteboard.promised-file-url"))
+        send_v_p(types_arr, sel(b"addObject:"), nsstr("NSPromiseContentsPboardType"))
+        send_v_p(types_arr, sel(b"addObject:"), nsstr("public.url"))
         send_v_p(cv, sel(b"registerForDraggedTypes:"), types_arr)
 
         event_queue: queue.SimpleQueue[tuple[str, object]] = queue.SimpleQueue()
@@ -3566,51 +3819,1555 @@ def _estimate_skew_deg_from_image(img: Image.Image) -> float:
     """粗估图片倾斜角（度），范围约 ±8°。"""
     gray = img.convert("L")
     w, h = gray.size
-    scale = max(1, max(w, h) // 700)
-    small = gray.resize((max(16, w // scale), max(16, h // scale)))
-    sw, sh = small.size
-    raw = small.tobytes()
+    limit = 360
+    scale = max(1.0, max(w, h) / limit)
+    sw, sh = max(16, int(w / scale)), max(16, int(h / scale))
+    small = gray.resize((sw, sh), _PIL_BILINEAR)
     thr = 168
+
+    def score(angle: float) -> float:
+        rot = small if angle == 0 else small.rotate(angle, resample=_PIL_BILINEAR, fillcolor=255)
+        data = rot.tobytes()
+        try:
+            import numpy as np
+
+            arr = np.frombuffer(data, dtype=np.uint8).reshape(sh, sw)
+            counts = np.count_nonzero(arr[:, ::2] < thr, axis=1)
+            return float(counts.var())
+        except Exception:
+            row_sums = [
+                sum(1 for x in range(0, sw, 2) if data[y * sw + x] < thr) for y in range(sh)
+            ]
+            mean = sum(row_sums) / max(len(row_sums), 1)
+            return sum((v - mean) ** 2 for v in row_sums) / max(len(row_sums), 1)
+
     best_angle = 0.0
     best_score = -1.0
-    for tenths in range(-80, 81, 5):
-        angle = tenths / 10.0
-        rot = small.rotate(angle, resample=_PIL_BILINEAR, fillcolor=255)
-        data = rot.tobytes()
-        # 水平投影方差：文字行对齐时更大
-        row_sums = [
-            sum(1 for x in range(0, sw, 2) if data[y * sw + x] < thr) for y in range(sh)
-        ]
-        mean = sum(row_sums) / max(len(row_sums), 1)
-        var = sum((v - mean) ** 2 for v in row_sums) / max(len(row_sums), 1)
+    for angle in range(-8, 9):
+        var = score(float(angle))
         if var > best_score:
             best_score = var
-            best_angle = angle
-    if abs(best_angle) < 0.35:
+            best_angle = float(angle)
+    fine_best = best_angle
+    for tenths in range(-4, 5):
+        angle = best_angle + tenths / 10.0
+        if angle < -8 or angle > 8:
+            continue
+        var = score(angle)
+        if var > best_score:
+            best_score = var
+            fine_best = angle
+    if abs(fine_best) < 0.35:
         return 0.0
-    return max(-8.0, min(8.0, best_angle))
+    return max(-8.0, min(8.0, fine_best))
 
 
-def prepare_phone_scan_image(img: Image.Image) -> tuple[Image.Image, list[str]]:
+def _magic_y_lut() -> list[int]:
+    """把纸色推白，文字略压深，中间调（印章亮度）尽量不动。"""
+    lut: list[int] = []
+    for i in range(256):
+        if i < 72:
+            lut.append(int(i * 0.90))
+        elif i < 152:
+            lut.append(i)
+        elif i < 208:
+            t = (i - 152) / 56.0
+            lut.append(int(152 + t * 88))
+        else:
+            t = (i - 208) / 47.0
+            lut.append(min(255, int(240 + t * 15)))
+    return lut
+
+
+_MAGIC_Y_LUT = _magic_y_lut()
+
+
+def _otsu_threshold(hist: list[int]) -> int:
+    total = sum(hist)
+    if total <= 0:
+        return 128
+    sum_all = sum(i * hist[i] for i in range(256))
+    sum_b = 0
+    w_b = 0
+    best_var = -1.0
+    thr = 128
+    for i, count in enumerate(hist):
+        w_b += count
+        if w_b == 0:
+            continue
+        w_f = total - w_b
+        if w_f == 0:
+            break
+        sum_b += i * count
+        mean_b = sum_b / w_b
+        mean_f = (sum_all - sum_b) / w_f
+        var = w_b * w_f * (mean_b - mean_f) ** 2
+        if var > best_var:
+            best_var = var
+            thr = i
+    return thr
+
+
+def _largest_bright_corners(
+    mask: bytearray, w: int, h: int
+) -> Optional[tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int], int]]:
+    """最大亮色连通域的四角：左上、右上、右下、左下。"""
+    visited = bytearray(w * h)
+    best_area = 0
+    best = None
+    for start, val in enumerate(mask):
+        if val < 128 or visited[start]:
+            continue
+        stack = [start]
+        visited[start] = 1
+        area = 0
+        min_s = 10**9
+        max_s = -1
+        min_d = 10**9
+        max_d = -10**9
+        tl = tr = br = bl = (0, 0)
+        while stack:
+            i = stack.pop()
+            y, x = divmod(i, w)
+            area += 1
+            sxy = x + y
+            dxy = x - y
+            if sxy < min_s:
+                min_s = sxy
+                tl = (x, y)
+            if sxy > max_s:
+                max_s = sxy
+                br = (x, y)
+            if dxy > max_d:
+                max_d = dxy
+                tr = (x, y)
+            if dxy < min_d:
+                min_d = dxy
+                bl = (x, y)
+            if x > 0:
+                j = i - 1
+                if not visited[j] and mask[j] >= 128:
+                    visited[j] = 1
+                    stack.append(j)
+            if x + 1 < w:
+                j = i + 1
+                if not visited[j] and mask[j] >= 128:
+                    visited[j] = 1
+                    stack.append(j)
+            if y > 0:
+                j = i - w
+                if not visited[j] and mask[j] >= 128:
+                    visited[j] = 1
+                    stack.append(j)
+            if y + 1 < h:
+                j = i + w
+                if not visited[j] and mask[j] >= 128:
+                    visited[j] = 1
+                    stack.append(j)
+        if area > best_area:
+            best_area = area
+            best = (tl, tr, br, bl, area)
+    return best
+
+
+def _paper_mask_threshold(raw: bytes, sw: int, sh: int) -> Optional[int]:
+    """用画面边缘（桌面）和中心（纸张）的亮度差定阈值。纸边贴满画面时返回 None。"""
+    band = max(2, int(min(sw, sh) * 0.07))
+    border: list[int] = []
+    center: list[int] = []
+    cx0, cx1 = sw // 5, sw * 4 // 5
+    cy0, cy1 = sh // 5, sh * 4 // 5
+    for y in range(0, sh, 2):
+        row = y * sw
+        for x in range(0, sw, 2):
+            p = raw[row + x]
+            if x < band or y < band or x >= sw - band or y >= sh - band:
+                border.append(p)
+            elif cx0 <= x < cx1 and cy0 <= y < cy1:
+                center.append(p)
+    if len(border) < 16 or len(center) < 16:
+        return None
+    border.sort()
+    center.sort()
+    # 边缘取偏暗的一档，避免纸张已经贴到某一边时把阈值抬得太高
+    b_ref = border[len(border) // 5]
+    c_ref = center[len(center) // 2]
+    if c_ref < b_ref + 16:
+        return None
+    return int(b_ref + 0.40 * (c_ref - b_ref))
+
+
+def _quad_area(pts: list[tuple[float, float]]) -> float:
+    area = 0.0
+    for i in range(4):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % 4]
+        area += x1 * y2 - x2 * y1
+    return abs(area) * 0.5
+
+
+def _quad_is_convex(pts: list[tuple[float, float]]) -> bool:
+    signs: list[float] = []
+    for i in range(4):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % 4]
+        x3, y3 = pts[(i + 2) % 4]
+        cross = (x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2)
+        if abs(cross) < 1e-3:
+            return False
+        signs.append(cross)
+    return all(s > 0 for s in signs) or all(s < 0 for s in signs)
+
+
+def _corner_angle_deg(
+    a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]
+) -> float:
+    v1 = (a[0] - b[0], a[1] - b[1])
+    v2 = (c[0] - b[0], c[1] - b[1])
+    n1 = math.hypot(v1[0], v1[1])
+    n2 = math.hypot(v2[0], v2[1])
+    if n1 < 1e-6 or n2 < 1e-6:
+        return 0.0
+    cos = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+    return math.degrees(math.acos(cos))
+
+
+def _quad_acceptable(quad: list[tuple[float, float]], w: int, h: int) -> bool:
+    if len(quad) != 4 or w < 16 or h < 16:
+        return False
+    min_side = min(w, h)
+    for i in range(4):
+        for j in range(i + 1, 4):
+            if math.hypot(quad[i][0] - quad[j][0], quad[i][1] - quad[j][1]) < min_side * 0.12:
+                return False
+    if not _quad_is_convex(quad):
+        return False
+    area = _quad_area(quad)
+    if area < w * h * 0.12 or area > w * h * 0.97:
+        return False
+    for i in range(4):
+        ang = _corner_angle_deg(quad[(i - 1) % 4], quad[i], quad[(i + 1) % 4])
+        if ang < 36 or ang > 150:
+            return False
+    return True
+
+
+def _quad_hugs_frame(quad: list[tuple[float, float]], w: int, h: int) -> bool:
+    """四角贴着照片外框，说明把桌面也收进来了，不能拿来拉正。"""
+    margin = 0.025 * max(w, h)
+    near = 0
+    for x, y in quad:
+        if x <= margin or y <= margin or x >= w - 1 - margin or y >= h - 1 - margin:
+            near += 1
+    return near >= 3
+
+
+def _downscale_gray(img: Image.Image, long_side: int = 480) -> tuple[bytes, int, int, float, float]:
+    w, h = img.size
+    scale = max(w, h) / float(long_side)
+    if scale < 1:
+        scale = 1.0
+    sw = max(48, int(round(w / scale)))
+    sh = max(48, int(round(h / scale)))
+    small = img.convert("L").resize((sw, sh), _PIL_BILINEAR)
+    try:
+        small = small.filter(ImageFilter.GaussianBlur(radius=1.05))
+    except Exception:
+        pass
+    return small.tobytes(), sw, sh, w / sw, h / sh
+
+
+def _gradient_mag(raw: bytes, sw: int, sh: int) -> bytearray:
+    mag = bytearray(sw * sh)
+    for y in range(1, sh - 1):
+        row = y * sw
+        for x in range(1, sw - 1):
+            i = row + x
+            gx = abs(raw[i + 1] - raw[i - 1])
+            gy = abs(raw[i + sw] - raw[i - sw])
+            mag[i] = min(255, gx + gy)
+    return mag
+
+
+def _edge_threshold(mag: bytearray) -> int:
+    hist = [0] * 256
+    for v in mag:
+        hist[v] += 1
+    total = sum(hist)
+    need = total * 0.82
+    acc = 0
+    thr = 24
+    for i, count in enumerate(hist):
+        acc += count
+        if acc >= need:
+            thr = i
+            break
+    return max(16, min(thr, 70))
+
+
+def _dominant_edge_points(
+    pts: list[tuple[float, float]], vertical: bool
+) -> list[tuple[float, float]]:
+    """去掉桌面、横线造成的离群点，只留最集中的那一段纸边。"""
+    if len(pts) < 6:
+        return pts
+    coord = 0 if vertical else 1
+    bin_size = 8.0
+    bins: dict[int, list[tuple[float, float]]] = {}
+    for p in pts:
+        key = int(p[coord] // bin_size)
+        bins.setdefault(key, []).append(p)
+    best: list[tuple[float, float]] = []
+    for key in bins:
+        group: list[tuple[float, float]] = []
+        for delta in range(-3, 4):
+            group.extend(bins.get(key + delta, []))
+        if len(group) > len(best):
+            best = group
+    return best or pts
+
+
+def _fit_edge_line(
+    pts: list[tuple[float, float]], vertical: bool
+) -> Optional[tuple[float, float]]:
+    """竖边拟合 x = a*y + b，横边拟合 y = a*x + b。返回 (a, b)。"""
+    pts = _dominant_edge_points(pts, vertical)
+    if len(pts) < 6:
+        return None
+    if vertical:
+        indep = [p[1] for p in pts]
+        dep = [p[0] for p in pts]
+    else:
+        indep = [p[0] for p in pts]
+        dep = [p[1] for p in pts]
+    n = float(len(pts))
+    mean_i = sum(indep) / n
+    mean_d = sum(dep) / n
+    var_i = sum((v - mean_i) ** 2 for v in indep)
+    if var_i < 1e-3:
+        # 边几乎与坐标轴垂直，退化为常数
+        return (0.0, mean_d)
+    cov = sum((indep[i] - mean_i) * (dep[i] - mean_d) for i in range(len(pts)))
+    a = cov / var_i
+    b = mean_d - a * mean_i
+    resid = [abs(dep[i] - (a * indep[i] + b)) for i in range(len(pts))]
+    order = sorted(range(len(pts)), key=lambda i: resid[i])
+    keep_n = max(6, int(len(pts) * 0.8))
+    kept = [pts[i] for i in order[:keep_n]]
+    if len(kept) < len(pts):
+        indep = [p[1] if vertical else p[0] for p in kept]
+        dep = [p[0] if vertical else p[1] for p in kept]
+        n = float(len(kept))
+        mean_i = sum(indep) / n
+        mean_d = sum(dep) / n
+        var_i = sum((v - mean_i) ** 2 for v in indep)
+        if var_i < 1e-3:
+            return (0.0, mean_d)
+        cov = sum((indep[i] - mean_i) * (dep[i] - mean_d) for i in range(len(kept)))
+        a = cov / var_i
+        b = mean_d - a * mean_i
+        resid = [abs(dep[i] - (a * indep[i] + b)) for i in range(len(kept))]
+    resid.sort()
+    if resid[len(resid) // 2] > 12:
+        return None
+    return (a, b)
+
+
+def _intersect_edges(
+    left: tuple[float, float],
+    right: tuple[float, float],
+    top: tuple[float, float],
+    bottom: tuple[float, float],
+) -> Optional[list[tuple[float, float]]]:
+    """left/right: x=a*y+b；top/bottom: y=a*x+b。顺序：左上、右上、右下、左下。"""
+
+    def cross(vert: tuple[float, float], horiz: tuple[float, float]) -> Optional[tuple[float, float]]:
+        av, bv = vert
+        ah, bh = horiz
+        denom = 1.0 - av * ah
+        if abs(denom) < 1e-4:
+            return None
+        x = (av * bh + bv) / denom
+        y = ah * x + bh
+        return x, y
+
+    tl = cross(left, top)
+    tr = cross(right, top)
+    br = cross(right, bottom)
+    bl = cross(left, bottom)
+    if not all((tl, tr, br, bl)):
+        return None
+    return [tl, tr, br, bl]  # type: ignore[list-item]
+
+
+def _edge_document_quad(
+    raw: bytes, mag: bytearray, sw: int, sh: int, thr: int
+) -> Optional[list[tuple[float, float]]]:
+    """从照片四边向内找纸张边界，避开纸面内部的横线。"""
+
+    def scan(side: str) -> list[tuple[float, float]]:
+        pts: list[tuple[float, float]] = []
+        if side in ("left", "right"):
+            y0, y1 = int(sh * 0.12), int(sh * 0.88)
+            step = max(1, sh // 36)
+            inward_limit = int(sw * 0.46)
+            for y in range(y0, y1, step):
+                xs = range(2, inward_limit) if side == "left" else range(sw - 3, sw - inward_limit, -1)
+                for x in xs:
+                    i = y * sw + x
+                    if mag[i] < thr:
+                        continue
+                    if side == "left" and raw[i + 2] + 6 < raw[max(0, i - 2)]:
+                        continue
+                    if side == "right" and raw[i - 2] + 6 < raw[min(sw * sh - 1, i + 2)]:
+                        continue
+                    # 进入纸张：沿扫描方向再往里应更亮
+                    if side == "left" and raw[min(sw * sh - 1, i + 3)] < raw[i] - 4:
+                        continue
+                    if side == "right" and raw[max(0, i - 3)] < raw[i] - 4:
+                        continue
+                    pts.append((float(x), float(y)))
+                    break
+        else:
+            x0, x1 = int(sw * 0.12), int(sw * 0.88)
+            step = max(1, sw // 36)
+            inward_limit = int(sh * 0.46)
+            for x in range(x0, x1, step):
+                ys = range(2, inward_limit) if side == "top" else range(sh - 3, sh - inward_limit, -1)
+                for y in ys:
+                    i = y * sw + x
+                    if mag[i] < thr:
+                        continue
+                    if side == "top" and raw[min(sw * sh - 1, i + 3 * sw)] < raw[i] - 4:
+                        continue
+                    if side == "bottom" and raw[max(0, i - 3 * sw)] < raw[i] - 4:
+                        continue
+                    pts.append((float(x), float(y)))
+                    break
+        return pts
+
+    left = _fit_edge_line(scan("left"), True)
+    right = _fit_edge_line(scan("right"), True)
+    top = _fit_edge_line(scan("top"), False)
+    bottom = _fit_edge_line(scan("bottom"), False)
+    if not all((left, right, top, bottom)):
+        return None
+    return _intersect_edges(left, right, top, bottom)  # type: ignore[arg-type]
+
+
+def _brightness_document_quad(
+    raw: bytes, sw: int, sh: int
+) -> Optional[list[tuple[float, float]]]:
+    thr = _paper_mask_threshold(raw, sw, sh)
+    if thr is None:
+        return None
+    mask = bytearray(sw * sh)
+    for i, p in enumerate(raw):
+        if p >= thr:
+            mask[i] = 255
+    found = _largest_bright_corners(mask, sw, sh)
+    if not found:
+        return None
+    tl, tr, br, bl, area = found
+    if area < sw * sh * 0.12 or area > sw * sh * 0.92:
+        return None
+    return [
+        (float(tl[0]), float(tl[1])),
+        (float(tr[0]), float(tr[1])),
+        (float(br[0]), float(br[1])),
+        (float(bl[0]), float(bl[1])),
+    ]
+
+
+def _detect_document_quad(img: Image.Image) -> Optional[list[tuple[float, float]]]:
     """
-    单张翻拍图：裁纸边 → 纠偏 → 增强。
+    找纸张四角（原图像素，顺序：左上、右上、右下、左下）。
+    先沿照片边缘找纸边，浅色桌面也能用；亮度法只作兜底。
+    """
+    w, h = img.size
+    if w < 80 or h < 80:
+        return None
+    # 只在纸和背景亮度差得开时用四角。浅色桌面会被收进纸里，拉正后字会被拉斜。
+    raw, sw, sh, sx, sy = _downscale_gray(img)
+    small_quad = _brightness_document_quad(raw, sw, sh)
+    if not small_quad:
+        return None
+    quad = [(x * sx, y * sy) for x, y in small_quad]
+    if _quad_hugs_frame(quad, w, h) or not _quad_acceptable(quad, w, h):
+        return None
+    return quad
+
+
+def _quad_nearly_axis_aligned(
+    quad: list[tuple[float, float]], size: tuple[int, int], *, tol_ratio: float = 0.025
+) -> bool:
+    w, h = size
+    xs = [p[0] for p in quad]
+    ys = [p[1] for p in quad]
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    corners = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+    tol = tol_ratio * max(w, h)
+    for px, py in quad:
+        if min(math.hypot(px - cx, py - cy) for cx, cy in corners) > tol:
+            return False
+    return True
+
+
+def _quad_crop_box(
+    quad: list[tuple[float, float]], size: tuple[int, int], *, pad_ratio: float = 0.006
+) -> Optional[tuple[int, int, int, int]]:
+    w, h = size
+    xs = [p[0] for p in quad]
+    ys = [p[1] for p in quad]
+    pad = max(1, int(min(w, h) * pad_ratio))
+    x0 = max(0, int(math.floor(min(xs))) - pad)
+    y0 = max(0, int(math.floor(min(ys))) - pad)
+    x1 = min(w, int(math.ceil(max(xs))) + pad)
+    y1 = min(h, int(math.ceil(max(ys))) + pad)
+    if x1 - x0 < 40 or y1 - y0 < 40:
+        return None
+    return x0, y0, x1, y1
+
+
+def _inset_quad(
+    quad: list[tuple[float, float]], ratio: float = 0.012
+) -> list[tuple[float, float]]:
+    cx = sum(p[0] for p in quad) / 4.0
+    cy = sum(p[1] for p in quad) / 4.0
+    return [(x + (cx - x) * ratio, y + (cy - y) * ratio) for x, y in quad]
+
+
+def _solve_linear_8(rows: list[list[float]]) -> Optional[list[float]]:
+    n = 8
+    m = [row[:] for row in rows]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) < 1e-8:
+            return None
+        if pivot != col:
+            m[col], m[pivot] = m[pivot], m[col]
+        div = m[col][col]
+        for j in range(col, n + 1):
+            m[col][j] /= div
+        for r in range(n):
+            if r == col:
+                continue
+            factor = m[r][col]
+            if factor == 0.0:
+                continue
+            for j in range(col, n + 1):
+                m[r][j] -= factor * m[col][j]
+    return [m[i][n] for i in range(n)]
+
+
+def _perspective_coeffs(
+    src: list[tuple[float, float]], dst_w: int, dst_h: int
+) -> Optional[list[float]]:
+    """Pillow 透视系数：输出像素映射回输入四角。src 顺序为左上、右上、右下、左下。"""
+    dest = (
+        (0.0, 0.0),
+        (float(dst_w - 1), 0.0),
+        (float(dst_w - 1), float(dst_h - 1)),
+        (0.0, float(dst_h - 1)),
+    )
+    rows: list[list[float]] = []
+    for (u, v), (x, y) in zip(src, dest):
+        rows.append([x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u])
+        rows.append([0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v])
+    return _solve_linear_8(rows)
+
+
+def _point_in_quad(x: float, y: float, pts: list[tuple[float, float]]) -> bool:
+    inside = False
+    j = len(pts) - 1
+    for i, (xi, yi) in enumerate(pts):
+        xj, yj = pts[j]
+        if ((yi > y) != (yj > y)) and (
+            x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi
+        ):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _rect_to_quad(
+    crop: tuple[float, float, float, float],
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]:
+    left, top, right, bottom = crop
+    return ((left, top), (right, top), (right, bottom), (left, bottom))
+
+
+def _quad_to_fractions(
+    quad: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+    size: tuple[int, int],
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]:
+    w, h = size
+    return tuple(
+        (
+            min(1.0, max(0.0, float(x) / max(w, 1))),
+            min(1.0, max(0.0, float(y) / max(h, 1))),
+        )
+        for x, y in quad
+    )  # type: ignore[return-value]
+
+
+def _manual_quad_ok(pts: list[tuple[float, float]]) -> bool:
+    """手工四角：允许贴满画面，但必须是还能拉正的凸四边形。"""
+    if len(pts) != 4:
+        return False
+    for i in range(4):
+        for j in range(i + 1, 4):
+            if math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]) < 0.08:
+                return False
+    if not _quad_is_convex(pts):
+        return False
+    if _quad_area(pts) < 0.08:
+        return False
+    for i in range(4):
+        ang = _corner_angle_deg(pts[(i - 1) % 4], pts[i], pts[(i + 1) % 4])
+        if ang < 20 or ang > 160:
+            return False
+    return True
+
+
+def _normalize_quad(quad: object) -> Optional[
+    tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]
+]:
+    if not isinstance(quad, (tuple, list)) or len(quad) != 4:
+        return None
+    pts: list[tuple[float, float]] = []
+    for point in quad:
+        if not isinstance(point, (tuple, list)) or len(point) != 2:
+            return None
+        try:
+            x = float(point[0])
+            y = float(point[1])
+        except (TypeError, ValueError):
+            return None
+        pts.append((min(1.0, max(0.0, x)), min(1.0, max(0.0, y))))
+    if not _manual_quad_ok(pts):
+        return None
+    return (pts[0], pts[1], pts[2], pts[3])
+
+
+def _warp_document(
+    img: Image.Image, quad: list[tuple[float, float]], *, inset: float = 0.004
+) -> Image.Image:
+    src = _inset_quad(quad, inset) if inset else list(quad)
+    tl, tr, br, bl = src
+    top = math.hypot(tr[0] - tl[0], tr[1] - tl[1])
+    bottom = math.hypot(br[0] - bl[0], br[1] - bl[1])
+    left = math.hypot(bl[0] - tl[0], bl[1] - tl[1])
+    right = math.hypot(br[0] - tr[0], br[1] - tr[1])
+    width = int(round(max(top, bottom)))
+    height = int(round(max(left, right)))
+    width = max(32, min(width, 8000))
+    height = max(32, min(height, 8000))
+    if width < 32 or height < 32 or width / height > 8 or height / width > 8:
+        raise ValueError("纸张四角不可靠")
+    coeffs = _perspective_coeffs([tl, tr, br, bl], width, height)
+    if not coeffs or len(coeffs) != 8:
+        raise ValueError("无法计算透视")
+    return img.transform(
+        (width, height),
+        _PIL_PERSPECTIVE,
+        coeffs,
+        resample=_PIL_BICUBIC,
+        fillcolor=(255, 255, 255),
+    )
+
+
+def _text_line_profile(img: Image.Image) -> tuple[float, int]:
+    """返回 (行投影方差, 水平文字行峰数)。纸张外轮廓只有一两条峰，真文字行会有很多峰。"""
+    gray = img.convert("L")
+    w, h = gray.size
+    if w < 16 or h < 16:
+        return 0.0, 0
+    scale = max(1, max(w, h) // 360)
+    sw, sh = max(16, w // scale), max(16, h // scale)
+    small = gray.resize((sw, sh), _PIL_BILINEAR)
+    raw = small.tobytes()
+    thr = 150
+    rows: list[int] = []
+    dark = 0
+    total = 0
+    for y in range(sh):
+        base = y * sw
+        count = 0
+        for x in range(0, sw, 2):
+            total += 1
+            if raw[base + x] < thr:
+                count += 1
+                dark += 1
+        rows.append(count)
+    if total <= 0:
+        return 0.0, 0
+    ratio = dark / total
+    if ratio < 0.02 or ratio > 0.55:
+        return 0.0, 0
+    mean = sum(rows) / len(rows)
+    score = sum((v - mean) ** 2 for v in rows) / len(rows)
+    peaks = 0
+    for i in range(1, len(rows) - 1):
+        if (
+            rows[i] >= rows[i - 1]
+            and rows[i] > rows[i + 1]
+            and rows[i] > mean * 1.2
+            and rows[i] >= 2
+        ):
+            peaks += 1
+    return score, peaks
+
+
+def _text_line_score(img: Image.Image) -> float:
+    """文字行越水平，按行统计的暗像素方差越大。无明显文字时返回 0。"""
+    return _text_line_profile(img)[0]
+
+
+def _maybe_upright(img: Image.Image) -> tuple[Image.Image, int]:
+    """文字明显横竖颠倒时转 90° 或 270°。180° 不猜，避免把文书倒过来。"""
+    thumb = img.copy()
+    thumb.thumbnail((420, 420), _PIL_BILINEAR)
+    base, base_peaks = _text_line_profile(thumb)
+    best_deg = 0
+    best = base
+    best_peaks = base_peaks
+    for deg in (90, 270):
+        turned = thumb.rotate(deg, expand=True, fillcolor=(255, 255, 255))
+        score, peaks = _text_line_profile(turned)
+        if score > best and peaks >= best_peaks:
+            best = score
+            best_peaks = peaks
+            best_deg = deg
+    # 必须真的出现多条水平文字行。只凭方差会把「竖放的纸张轮廓」误转 90°。
+    if best_deg == 0 or best < 8 or best_peaks < 6:
+        return img, 0
+    if best_peaks < base_peaks + 2:
+        return img, 0
+    if base > 0 and best < base * 1.45:
+        return img, 0
+    # rotate(90/270) 为逆时针，与 Transpose.ROTATE_90 / ROTATE_270 一致
+    transpose = _PIL_ROTATE_90 if best_deg == 90 else _PIL_ROTATE_270
+    if transpose is not None:
+        return img.transpose(transpose), best_deg
+    return (
+        img.rotate(best_deg, resample=_PIL_BICUBIC, expand=True, fillcolor=(255, 255, 255)),
+        best_deg,
+    )
+
+
+def _trim_white_margins(img: Image.Image, *, thr: int = 248, max_frac: float = 0.08) -> Image.Image:
+    """去掉旋转扩边留下的纯白边，不裁进正文。"""
+    gray = img.convert("L")
+    w, h = gray.size
+    if w < 48 or h < 48:
+        return img
+    scale = max(1, max(w, h) // 480)
+    sw, sh = max(16, w // scale), max(16, h // scale)
+    raw = gray.resize((sw, sh), _PIL_BILINEAR).tobytes()
+
+    def row_white(y: int) -> bool:
+        base = y * sw
+        white = sum(1 for x in range(sw) if raw[base + x] >= thr)
+        return white >= sw * 0.985
+
+    def col_white(x: int) -> bool:
+        white = sum(1 for y in range(sh) if raw[y * sw + x] >= thr)
+        return white >= sh * 0.985
+
+    top = 0
+    while top < sh * max_frac and row_white(top):
+        top += 1
+    bottom = sh - 1
+    while bottom > sh * (1 - max_frac) and row_white(bottom):
+        bottom -= 1
+    left = 0
+    while left < sw * max_frac and col_white(left):
+        left += 1
+    right = sw - 1
+    while right > sw * (1 - max_frac) and col_white(right):
+        right -= 1
+    if bottom - top < sh * 0.6 or right - left < sw * 0.6:
+        return img
+    if top == 0 and left == 0 and bottom >= sh - 1 and right >= sw - 1:
+        return img
+    return img.crop(
+        (
+            max(0, left * scale),
+            max(0, top * scale),
+            min(w, (right + 1) * scale),
+            min(h, (bottom + 1) * scale),
+        )
+    )
+
+
+def _flatten_document_lighting(
+    img: Image.Image, *, gain: float = 236.0, illum_floor: int = 40
+) -> Image.Image:
+    """按纸面亮度场把阴影抬平。文字是细暗线，不会被当成阴影。"""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 16 or h < 16:
+        return rgb
+    lum = rgb.convert("L")
+    dw = max(8, w // 36)
+    dh = max(8, h // 36)
+    illum = lum.resize((dw, dh), _PIL_BILINEAR)
+    try:
+        illum = illum.filter(ImageFilter.MaxFilter(3))
+    except Exception:
+        pass
+    illum = illum.resize((w, h), _PIL_BILINEAR)
+    floor = max(16, min(int(illum_floor), 120))
+    illum = illum.point([floor if i < floor else i for i in range(256)])
+    # ImageMath 只能用整数去填图，小数增益会在创建常量图时失败
+    expr = f"convert(a * {int(round(gain))} / b, 'L')"
+    channels = [
+        ImageMath.unsafe_eval(expr, a=ch, b=illum) for ch in rgb.split()
+    ]
+    return Image.merge("RGB", tuple(channels))
+
+
+def _whiten_paper_keep_color(img: Image.Image) -> Image.Image:
+    y, cb, cr = img.convert("YCbCr").split()
+    y = y.point(_MAGIC_Y_LUT)
+    return Image.merge("YCbCr", (y, cb, cr)).convert("RGB")
+
+
+def _to_document_bw(img: Image.Image) -> Image.Image:
+    gray = ImageOps.autocontrast(img.convert("L"), cutoff=1)
+    hist = gray.histogram()
+    hist = hist[:256] if len(hist) > 256 else hist + [0] * (256 - len(hist))
+    thr = _otsu_threshold(hist)
+    lo = max(0, thr - 16)
+    hi = min(255, thr + 20)
+    span = max(1, hi - lo)
+    lut = []
+    for i in range(256):
+        if i <= lo:
+            lut.append(0)
+        elif i >= hi:
+            lut.append(255)
+        else:
+            lut.append(int((i - lo) * 255 / span))
+    return gray.point(lut).convert("RGB")
+
+
+def _smooth_series(values: list[float], radius: int) -> list[float]:
+    if radius <= 0 or len(values) < 3:
+        return list(values)
+    out: list[float] = []
+    n = len(values)
+    for i in range(n):
+        a = max(0, i - radius)
+        b = min(n, i + radius + 1)
+        out.append(sum(values[a:b]) / (b - a))
+    return out
+
+
+def _longest_run(values: list[float], threshold: float, gap_frac: float = 0.05) -> Optional[tuple[int, int]]:
+    n = len(values)
+    if n < 8:
+        return None
+    max_gap = max(3, int(n * gap_frac))
+    best: Optional[tuple[int, int]] = None
+    i = 0
+    while i < n:
+        if values[i] < threshold:
+            i += 1
+            continue
+        j = i
+        gaps = 0
+        last = i
+        while j < n:
+            if values[j] >= threshold:
+                last = j
+                gaps = 0
+                j += 1
+            else:
+                gaps += 1
+                if gaps > max_gap:
+                    break
+                j += 1
+        if best is None or last - i > best[1] - best[0]:
+            best = (i, last)
+        i = last + 1
+    return best
+
+
+def _grow_run(
+    values: list[float], start: int, end: int, floor: float, hole_frac: float = 0.07
+) -> tuple[int, int]:
+    """从高置信纸区向外扩。中间允许一小段阴影，避免把签名裁掉。"""
+    n = len(values)
+    max_hole = max(4, int(n * hole_frac))
+
+    def step(i: int, delta: int) -> int:
+        while 0 < i < n - 1:
+            nxt = i + delta
+            if values[nxt] >= floor:
+                i = nxt
+                continue
+            j = nxt
+            hole = 0
+            while 0 <= j < n and values[j] < floor and hole < max_hole:
+                j += delta
+                hole += 1
+            if 0 <= j < n and values[j] >= floor:
+                i = j
+                continue
+            break
+        return i
+
+    return step(start, -1), step(end, 1)
+
+
+def _rotate_quarters(img: Image.Image, turns: int) -> Image.Image:
+    """顺时针转 90° 的倍数。"""
+    turns = int(turns) % 4
+    if turns == 0:
+        return img
+    rotate_180 = getattr(getattr(Image, "Transpose", Image), "ROTATE_180", None)
+    if turns == 1 and _PIL_ROTATE_270 is not None:
+        return img.transpose(_PIL_ROTATE_270)
+    if turns == 3 and _PIL_ROTATE_90 is not None:
+        return img.transpose(_PIL_ROTATE_90)
+    if turns == 2 and rotate_180 is not None:
+        return img.transpose(rotate_180)
+    return img.rotate(90 * turns, expand=True, fillcolor=(255, 255, 255))
+
+
+def _paper_color_bbox(img: Image.Image) -> Optional[tuple[int, int, int, int]]:
+    """
+    按纸色和桌面的色差找信纸。边缘若仍是桌面就往里收，
+    纸下沿的阴影里如果还有字，则把签名留在框内。
+    """
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 80 or h < 80:
+        return None
+    scale = max(1, max(w, h) // 480)
+    sw, sh = max(32, w // scale), max(32, h // scale)
+    small = rgb.resize((sw, sh), _PIL_BILINEAR)
+    raw = small.tobytes()
+    band = max(2, int(min(sw, sh) * 0.06))
+    border: list[tuple[int, int, int]] = []
+    center: list[tuple[int, int, int]] = []
+    for y in range(0, sh, 2):
+        for x in range(0, sw, 2):
+            i = (y * sw + x) * 3
+            pix = (raw[i], raw[i + 1], raw[i + 2])
+            if x < band or y < band or x >= sw - band or y >= sh - band:
+                border.append(pix)
+            elif sw // 5 <= x < sw * 4 // 5 and sh // 6 <= y < sh * 5 // 6:
+                center.append(pix)
+    if len(border) < 12 or len(center) < 12:
+        return None
+
+    def med(pts: list[tuple[int, int, int]]) -> tuple[int, int, int]:
+        return tuple(sorted(p[k] for p in pts)[len(pts) // 2] for k in range(3))  # type: ignore[return-value]
+
+    bg = med(border)
+    paper = med(center)
+
+    def dist(a: tuple[int, int, int], b: tuple[int, int, int]) -> int:
+        return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+
+    if dist(bg, paper) < 12:
+        return None
+    small_px = small.load()
+    mask = bytearray(sw * sh)
+    ink_rows = [0] * sh
+    for y in range(sh):
+        ink = 0
+        for x in range(sw):
+            r, g, b = small_px[x, y]
+            if r + g + b < 260:
+                ink += 1
+            if dist((r, g, b), paper) + 6 < dist((r, g, b), bg):
+                mask[y * sw + x] = 1
+        ink_rows[y] = ink
+    ys = [y for y in range(sh) if sum(mask[y * sw:(y + 1) * sw]) > sw * 0.18]
+    xs = [
+        x
+        for x in range(sw)
+        if sum(mask[y * sw + x] for y in range(sh)) > sh * 0.12
+    ]
+    if len(ys) < 8 or len(xs) < 8:
+        return None
+    y0, y1 = ys[0], ys[-1]
+    x0, x1 = xs[0], xs[-1]
+    limit = min(sh - 1, y1 + int(sh * 0.22))
+    y = y1 + 1
+    while y <= limit:
+        paperish = sum(mask[y * sw:(y + 1) * sw]) > sw * 0.05
+        has_ink = ink_rows[y] > sw * 0.01
+        if paperish or has_ink:
+            y1 = y
+            y += 1
+            continue
+        if y + 4 <= limit and any(
+            ink_rows[y + k] > sw * 0.01
+            or sum(mask[(y + k) * sw:(y + k + 1) * sw]) > sw * 0.05
+            for k in range(1, 5)
+        ):
+            y += 1
+            continue
+        break
+
+    def rim_is_desk(horizontal: bool, pos: int) -> bool:
+        bg_n = ink = n = 0
+        if horizontal:
+            coords = ((x, pos) for x in range(max(0, x0), min(sw, x1)))
+        else:
+            coords = ((pos, yy) for yy in range(max(0, y0), min(sh, y1)))
+        for xx, yy in coords:
+            r, g, b = small_px[xx, yy]
+            n += 1
+            if r + g + b < 280:
+                ink += 1
+            if dist((r, g, b), bg) + 4 < dist((r, g, b), paper):
+                bg_n += 1
+        return n > 8 and bg_n / n > 0.62 and ink / n < 0.03
+
+    for _ in range(int(sh * 0.16)):
+        if y0 < y1 - 8 and rim_is_desk(True, y0):
+            y0 += 1
+        else:
+            break
+    for _ in range(int(sh * 0.08)):
+        if y1 > y0 + 8 and rim_is_desk(True, y1):
+            y1 -= 1
+        else:
+            break
+    for _ in range(int(sw * 0.16)):
+        if x0 < x1 - 8 and rim_is_desk(False, x0):
+            x0 += 1
+        else:
+            break
+    for _ in range(int(sw * 0.16)):
+        if x1 > x0 + 8 and rim_is_desk(False, x1):
+            x1 -= 1
+        else:
+            break
+    x0 = max(0, x0 - 2)
+    y0 = max(0, y0 - 2)
+    x1 = min(sw - 1, x1 + 2)
+    y1 = min(sh - 1, y1 + max(2, int(sh * 0.035)))
+    if x1 - x0 < sw * 0.35 or y1 - y0 < sh * 0.35:
+        return None
+    box = (
+        int(x0 * scale),
+        int(y0 * scale),
+        min(w, int((x1 + 1) * scale)),
+        min(h, int((y1 + 1) * scale)),
+    )
+    if box[2] - box[0] < 40 or box[3] - box[1] < 40:
+        return None
+    if (box[2] - box[0]) * (box[3] - box[1]) > w * h * 0.98:
+        return None
+    return box
+
+
+def _fractions_to_box(
+    crop: tuple[float, float, float, float], size: tuple[int, int]
+) -> tuple[int, int, int, int]:
+    w, h = size
+    left, top, right, bottom = crop
+    x0 = max(0, min(w - 2, int(round(left * w))))
+    y0 = max(0, min(h - 2, int(round(top * h))))
+    x1 = max(x0 + 2, min(w, int(round(right * w))))
+    y1 = max(y0 + 2, min(h, int(round(bottom * h))))
+    return x0, y0, x1, y1
+
+
+def _box_to_fractions(
+    box: tuple[int, int, int, int], size: tuple[int, int]
+) -> tuple[float, float, float, float]:
+    w, h = size
+    x0, y0, x1, y1 = box
+    return (
+        max(0.0, x0 / max(w, 1)),
+        max(0.0, y0 / max(h, 1)),
+        min(1.0, x1 / max(w, 1)),
+        min(1.0, y1 / max(h, 1)),
+    )
+
+
+def _ruling_line_bands(img: Image.Image, strength: int) -> list[tuple[int, int]]:
+    """在页边空白处找淡红横格线，再按间距补上被字挡住的那几条。"""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 40 or h < 40 or strength <= 0:
+        return []
+    scale = max(1, max(w, h) // 900)
+    sw, sh = max(40, w // scale), max(40, h // scale)
+    small = rgb.resize((sw, sh), _PIL_BILINEAR)
+    raw = small.tobytes()
+    x_left0, x_left1 = int(sw * 0.05), int(sw * 0.22)
+    x_right0, x_right1 = int(sw * 0.78), int(sw * 0.96)
+    xs = list(range(x_left0, max(x_left0 + 1, x_left1))) + list(
+        range(x_right0, max(x_right0 + 1, x_right1))
+    )
+    scores = [0.0] * sh
+    for y in range(sh):
+        acc = 0.0
+        n = 0
+        base = y * sw * 3
+        for x in xs:
+            i = base + x * 3
+            r, g, b = raw[i], raw[i + 1], raw[i + 2]
+            if r + g + b < 260:
+                continue
+            acc += (r - g) * 1.25 + (r - b) * 0.35
+            n += 1
+        if n >= max(4, len(xs) * 0.35):
+            scores[y] = acc / n
+    resid = [0.0] * sh
+    radius = 8
+    for i in range(sh):
+        a = max(0, i - radius)
+        b = min(sh, i + radius + 1)
+        chunk = sorted(scores[j] for j in range(a, b) if scores[j] > 0)
+        if not chunk:
+            continue
+        resid[i] = scores[i] - chunk[len(chunk) // 3]
+    min_peak = max(0.35, 1.35 - strength / 90.0)
+    rows: list[int] = []
+    for y in range(2, sh - 2):
+        if resid[y] >= min_peak and resid[y] >= resid[y - 1] and resid[y] > resid[y + 1]:
+            rows.append(y)
+    bands: list[list[int]] = []
+    for y in rows:
+        if bands and y <= bands[-1][1] + 2:
+            bands[-1][1] = y
+        else:
+            bands.append([y, y])
+    bands = [b for b in bands if b[1] - b[0] <= 4]
+    centers = [(b[0] + b[1]) // 2 for b in bands]
+    gaps = [
+        centers[i + 1] - centers[i]
+        for i in range(len(centers) - 1)
+        if 8 <= centers[i + 1] - centers[i] <= 42
+    ]
+    if len(gaps) >= 3 and centers:
+        gaps.sort()
+        period = gaps[len(gaps) // 2]
+        phase = centers[len(centers) // 2]
+        filled: list[list[int]] = []
+        y = phase
+        while y > 2:
+            y -= period
+        y += period
+        while y < sh - 2:
+            if resid[y] > min_peak * 0.45 or max(resid[max(0, y - 1): y + 2]) > min_peak * 0.45:
+                filled.append([max(0, y - 1), min(sh - 1, y + 1)])
+            y += period
+        if len(filled) > len(bands):
+            bands = filled
+    out: list[tuple[int, int]] = []
+    for a, b in bands:
+        y0 = max(0, a * scale - 1)
+        y1 = min(h - 1, (b + 1) * scale + 1)
+        if y1 >= y0:
+            out.append((y0, y1))
+    return out
+
+
+def _remove_ruling_lines(img: Image.Image, strength: int) -> Image.Image:
+    """只替换亮且偏红的细格线像素。暗笔画和厚红章不动。"""
+    strength = max(0, min(100, int(strength)))
+    if strength <= 0:
+        return img
+    rgb = img.convert("RGB")
+    bands = _ruling_line_bands(rgb, strength)
+    if not bands:
+        return img
+    px = rgb.load()
+    w, h = rgb.size
+    need = max(2, int(11 - strength * 0.08))
+    blend = 0.45 + 0.5 * (strength / 100.0)
+    for y0, y1 in bands:
+        for y in range(y0, y1 + 1):
+            for x in range(w):
+                r, g, b = px[x, y]
+                lum = r + g + b
+                if lum < 360:
+                    continue
+                if r > g + 36 and lum < 520:
+                    continue
+                if (r - g) < need and (r - b) < need:
+                    continue
+                donors: list[tuple[int, int, int]] = []
+                for dy in (-8, -7, 7, 8):
+                    yy = y + dy
+                    if yy < 0 or yy >= h:
+                        continue
+                    sample = px[x, yy]
+                    if sample[0] + sample[1] + sample[2] > 340 and sample[0] - sample[1] < need + 2:
+                        donors.append(sample)
+                    if len(donors) >= 2:
+                        break
+                if not donors:
+                    continue
+                nr = sum(p[0] for p in donors) // len(donors)
+                ng = sum(p[1] for p in donors) // len(donors)
+                nb = sum(p[2] for p in donors) // len(donors)
+                px[x, y] = (
+                    int(r * (1 - blend) + nr * blend),
+                    int(g * (1 - blend) + ng * blend),
+                    int(b * (1 - blend) + nb * blend),
+                )
+    return rgb
+
+
+def _lift_creases(img: Image.Image, strength: int) -> Image.Image:
+    """把窄折痕抬向旁边纸色。细笔画窄于取样块，不会被当成折痕。"""
+    strength = max(0, min(100, int(strength)))
+    if strength <= 0:
+        return img.convert("RGB")
+    rgb = img.convert("RGB")
+    lum = rgb.convert("L")
+    w, h = lum.size
+    if w < 24 or h < 24:
+        return rgb
+    dw, dh = max(16, w // 36), max(16, h // 36)
+    illum = lum.resize((dw, dh), _PIL_BILINEAR)
+    try:
+        illum = illum.filter(ImageFilter.MaxFilter(3))
+        wide = illum.filter(ImageFilter.MaxFilter(5))
+    except Exception:
+        wide = illum
+    illum = Image.blend(illum, wide, strength / 100.0)
+    illum = illum.resize((w, h), _PIL_BILINEAR)
+    illum = illum.point(lambda i: 46 if i < 46 else i)
+    channels = [
+        ImageMath.unsafe_eval("convert(a * 226 / b, 'L')", a=ch, b=illum)
+        for ch in rgb.split()
+    ]
+    lifted = Image.merge("RGB", tuple(channels))
+    return Image.blend(rgb, lifted, 0.35 + 0.55 * (strength / 100.0))
+
+
+def _whiten_document(img: Image.Image, strength: int) -> Image.Image:
+    """把接近纸色的亮像素推白，暗字留住。红章亮度多在纸色以下，颜色留在色度里。"""
+    strength = max(0, min(100, int(strength)))
+    if strength <= 0:
+        return img.convert("RGB")
+    y, cb, cr = img.convert("YCbCr").split()
+    hist = y.histogram()
+    hist = hist[:256] if len(hist) > 256 else hist + [0] * (256 - len(hist))
+    total = sum(hist)
+    acc = 0
+    paper = 200
+    if total > 0:
+        for i, count in enumerate(hist):
+            acc += count
+            if acc >= total * 0.56:
+                paper = i
+                break
+    push = 0.42 + 0.5 * (strength / 100.0)
+    lut: list[int] = []
+    for i in range(256):
+        if i >= paper - 5:
+            lut.append(min(255, int(i + (255 - i) * push)))
+        elif i < 90:
+            lut.append(max(0, int(i * (1 - 0.06 * strength / 100.0))))
+        else:
+            lut.append(i)
+    return Image.merge("YCbCr", (y.point(lut), cb, cr)).convert("RGB")
+
+
+def _flatten_scan_lighting(img: Image.Image, crease: int) -> Image.Image:
+    """用比笔画宽的亮度块把阴影和折痕抬平。"""
+    rgb = img.convert("RGB")
+    crease = max(0, min(100, int(crease)))
+    lum = rgb.convert("L")
+    w, h = lum.size
+    if w < 24 or h < 24 or crease <= 0:
+        return rgb
+    divisor = 32 - int(crease * 0.16)
+    divisor = max(12, divisor)
+    dw, dh = max(10, w // divisor), max(10, h // divisor)
+    illum = lum.resize((dw, dh), _PIL_BILINEAR)
+    radius = 3 if crease < 55 else 7
+    try:
+        illum = illum.filter(ImageFilter.MaxFilter(radius))
+    except Exception:
+        pass
+    illum = illum.resize((w, h), _PIL_BILINEAR)
+    illum = illum.point(lambda i: 48 if i < 48 else i)
+    gain = 236 + int(crease * 0.14)
+    channels = [
+        ImageMath.unsafe_eval(f"convert(a * {gain} / b, 'L')", a=ch, b=illum)
+        for ch in rgb.split()
+    ]
+    return Image.merge("RGB", tuple(channels))
+
+
+def _wipe_light_rules(img: Image.Image, strength: int) -> Image.Image:
+    """亮且比上下更红的像素换成旁边纸色。暗字和深色红章留着。"""
+    strength = max(0, min(100, int(strength)))
+    if strength <= 0:
+        return img
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 20 or h < 24:
+        return rgb
+    try:
+        import numpy as np
+    except ImportError:
+        return _wipe_light_rules_slow(rgb, strength, w, h)
+    src = np.asarray(rgb, dtype=np.int16)
+    gap = 8 if h > 400 else 5
+    red_need = max(2, int(8 - strength * 0.06))
+    out = src.copy()
+    for y in range(gap, h - gap):
+        row = out[y]
+        up = out[y - gap]
+        down = out[y + gap]
+        r = row[:, 0]
+        g = row[:, 1]
+        b = row[:, 2]
+        total = r + g + b
+        rg = r - g
+        up_sum = up[:, 0] + up[:, 1] + up[:, 2]
+        down_sum = down[:, 0] + down[:, 1] + down[:, 2]
+        mask = total >= 470
+        mask &= (rg >= red_need) | ((r - b) >= red_need)
+        mask &= ~((r > g + 42) & (total < 560))
+        mask &= (up_sum >= 450) & (down_sum >= 450)
+        mask &= (rg > (up[:, 0] - up[:, 1] + 2)) | (rg > (down[:, 0] - down[:, 1] + 2))
+        if not mask.any():
+            continue
+        out[y, mask] = (up[mask].astype(np.int16) + down[mask]) // 2
+    return Image.fromarray(out.astype(np.uint8), "RGB")
+
+
+def _wipe_light_rules_slow(
+    rgb: Image.Image, strength: int, w: int, h: int
+) -> Image.Image:
+    px = rgb.load()
+    gap = 8 if h > 400 else 5
+    red_need = max(2, int(8 - strength * 0.06))
+    for y in range(gap, h - gap):
+        for x in range(w):
+            r, g, b = px[x, y]
+            if r + g + b < 470:
+                continue
+            if (r - g) < red_need and (r - b) < red_need:
+                continue
+            if r > g + 42 and r + g + b < 560:
+                continue
+            up = px[x, y - gap]
+            down = px[x, y + gap]
+            if up[0] + up[1] + up[2] < 450 or down[0] + down[1] + down[2] < 450:
+                continue
+            if (r - g) <= (up[0] - up[1]) + 2 and (r - g) <= (down[0] - down[1]) + 2:
+                continue
+            px[x, y] = (
+                (up[0] + down[0]) // 2,
+                (up[1] + down[1]) // 2,
+                (up[2] + down[2]) // 2,
+            )
+    return rgb
+
+
+def _levels_whiten(img: Image.Image, strength: int) -> Image.Image:
+    """把纸面色阶拉到白，字压暗，亮处的偏色收成中性。"""
+    strength = max(0, min(100, int(strength)))
+    if strength <= 0:
+        return img.convert("RGB")
+    y, cb, cr = img.convert("YCbCr").split()
+    hist = y.histogram()
+    hist = hist[:256] if len(hist) > 256 else hist + [0] * (256 - len(hist))
+    total = sum(hist)
+    if total <= 0:
+        return img.convert("RGB")
+    acc = 0
+    black = 40
+    for i, count in enumerate(hist):
+        acc += count
+        if acc >= total * 0.04:
+            black = min(i, 96)
+            break
+    below = sum(hist[:248]) or 1
+    acc = 0
+    white = 210
+    for i, count in enumerate(hist[:248]):
+        acc += count
+        if acc >= below * 0.62:
+            white = max(i, black + 24)
+            break
+    # 强度低时白点往上收，避免整页一下变成纯白
+    white = int(white + (255 - white) * (1 - strength / 100.0) * 0.45)
+    scale = 255.0 / max(1, white - black)
+    lut = [max(0, min(255, int((i - black) * scale))) for i in range(256)]
+    y2 = y.point(lut)
+    factor = y2.point([255 if i < 145 else 14 for i in range(256)])
+    cb2 = ImageMath.unsafe_eval("convert(128 + (a - 128) * b / 255, 'L')", a=cb, b=factor)
+    cr2 = ImageMath.unsafe_eval("convert(128 + (a - 128) * b / 255, 'L')", a=cr, b=factor)
+    out = Image.merge("YCbCr", (y2, cb2, cr2)).convert("RGB")
+    if strength >= 100:
+        return out
+    return Image.blend(img.convert("RGB"), out, 0.55 + 0.45 * strength / 100.0)
+
+
+def _sharpen_scan(img: Image.Image, sharp: int) -> Image.Image:
+    sharp = max(0, min(100, int(sharp)))
+    if sharp <= 0:
+        return img
+    return ImageEnhance.Sharpness(img).enhance(1.0 + sharp / 100.0 * 1.25)
+
+
+def _apply_scan_look(
+    img: Image.Image, mode: str, tune: Optional[ScanTune] = None
+) -> tuple[Image.Image, str]:
+    tune = (tune or ScanTune()).clamped()
+    if mode == "geom":
+        return img, "已只做拉正纠偏"
+    work = img.convert("RGB")
+    notes: list[str] = []
+    if tune.crease > 0:
+        work = _flatten_scan_lighting(work, tune.crease)
+        notes.append("已去折痕")
+    if tune.lines > 0:
+        work = _wipe_light_rules(work, tune.lines)
+        notes.append("已去格线")
+    if mode == "gray":
+        gray = ImageOps.grayscale(work)
+        gray = ImageOps.autocontrast(gray, cutoff=1)
+        gray = _sharpen_scan(gray, tune.sharp)
+        return gray.convert("RGB"), "已转为省墨灰度"
+    if mode == "bw":
+        bw = _to_document_bw(work)
+        bw = _sharpen_scan(bw, tune.sharp)
+        return bw, "已转为黑白"
+    if mode == "bright":
+        work = ImageEnhance.Brightness(work).enhance(1.06)
+        work = ImageEnhance.Contrast(work).enhance(1.06)
+        if tune.whiten > 0:
+            work = _levels_whiten(work, max(30, tune.whiten - 20))
+            notes.append("已增亮")
+        if tune.lines > 0:
+            work = _wipe_light_rules(work, tune.lines)
+        work = _sharpen_scan(work, tune.sharp)
+        if tune.sharp > 0:
+            notes.append("已锐化")
+        return work, "、".join(notes) if notes else "已增亮"
+    if tune.whiten > 0:
+        work = _levels_whiten(work, tune.whiten)
+        notes.append("已将纸面推白")
+    if tune.lines > 0:
+        work = _wipe_light_rules(work, tune.lines)
+    work = _sharpen_scan(work, tune.sharp)
+    if tune.sharp > 0:
+        notes.append("已锐化")
+    return work, "、".join(notes) if notes else "已增强"
+
+
+def _normalize_scan_mode(mode: str) -> str:
+    allowed = {key for key, _label in SCAN_LOOK_CHOICES}
+    return mode if mode in allowed else "magic"
+
+
+def _geometry_scan_image(
+    img: Image.Image, tune: Optional[ScanTune] = None
+) -> tuple[Image.Image, list[str]]:
+    """按手工裁边或纸色裁边，深色背景上再尝试四角拉正，最后小幅纠偏。"""
+    notes: list[str] = []
+    tune = (tune or ScanTune()).clamped()
+    try:
+        src = ImageOps.exif_transpose(img)
+    except Exception:
+        src = img
+    work = src.convert("RGB")
+    if tune.turns:
+        work = _rotate_quarters(work, tune.turns)
+        notes.append(f"已旋转 {90 * tune.turns}°")
+    manual_quad = tune.quad
+    manual = tune.crop
+    if manual_quad is not None:
+        w, h = work.size
+        pts = [(x * w, y * h) for x, y in manual_quad]
+        try:
+            if _quad_nearly_axis_aligned(pts, work.size):
+                box = _quad_crop_box(pts, work.size, pad_ratio=0.0)
+                if box is None:
+                    raise ValueError("四角太靠近")
+                work = work.crop(box)
+                notes.append("已按手工裁边")
+            else:
+                work = _warp_document(work, pts, inset=0.0)
+                notes.append("已按四角拉正")
+        except Exception:
+            box = _quad_crop_box(pts, work.size, pad_ratio=0.0)
+            if box is None:
+                raise
+            work = work.crop(box)
+            notes.append("已按外接矩形裁边")
+    elif manual is not None:
+        box = _fractions_to_box(manual, work.size)
+        work = work.crop(box)
+        notes.append("已按手工裁边")
+    else:
+        color_box = None
+        try:
+            color_box = _paper_color_bbox(work)
+        except Exception:
+            color_box = None
+        if color_box is not None:
+            work = work.crop(color_box)
+            notes.append("已按纸色裁边")
+        else:
+            quad: Optional[list[tuple[float, float]]] = None
+            try:
+                quad = _detect_document_quad(work)
+            except Exception:
+                quad = None
+            warped = False
+            if quad is not None and _quad_nearly_axis_aligned(quad, work.size):
+                box = _quad_crop_box(quad, work.size)
+                if box is not None:
+                    work = work.crop(box)
+                    notes.append("已裁纸边")
+                    warped = True
+            elif quad is not None:
+                try:
+                    work = _warp_document(work, quad)
+                    notes.append("已透视拉正")
+                    warped = True
+                except Exception:
+                    quad = None
+            if not warped and quad is None:
+                box = _detect_paper_bbox_px(work)
+                if box is not None:
+                    work = work.crop(box)
+                    notes.append("已裁纸边")
+    return work, notes
+
+
+def prepare_phone_scan_image(
+    img: Image.Image,
+    mode: str = "magic",
+    tune: Optional[ScanTune] = None,
+) -> tuple[Image.Image, list[str]]:
+    """
+    单张翻拍图：裁边 → 纠偏 → 去折痕、去格线、纸面推白。
+    mode：magic 智能增强 / bright 增亮 / bw 黑白 / gray 省墨 / geom 只校正。
+    tune.crop 为手工裁边比例；为 None 时按纸色自动裁。
     返回 (结果图, 步骤说明)。
     """
-    notes: list[str] = []
-    work = img.convert("RGB")
-    box = _detect_paper_bbox_px(work)
-    if box is not None:
-        work = work.crop(box)
-        notes.append("已裁纸边")
-    angle = _estimate_skew_deg_from_image(work)
-    if abs(angle) >= 0.4:
-        # PIL rotate：正角逆时针；纠偏需转回水平
-        work = work.rotate(
-            angle, resample=_PIL_BICUBIC, expand=True, fillcolor=(255, 255, 255)
-        )
-        notes.append(f"已纠偏 {angle:.1f}°")
-    work = _enhance_scan_image(work)
-    notes.append("已增强对比度")
+    mode = _normalize_scan_mode(mode)
+    tune = (tune or ScanTune()).clamped()
+    work, notes = _geometry_scan_image(img, tune)
+    try:
+        work, look_note = _apply_scan_look(work, mode, tune)
+    except Exception:
+        work = _enhance_scan_image(work)
+        look_note = "已增强对比度"
+    notes.append(look_note)
     return work, notes
 
 
@@ -3648,10 +5405,12 @@ def enhance_phone_scan_pdf(
     password: str = "",
     *,
     dpi: int = 160,
+    mode: str = "magic",
+    tune: Optional[ScanTune] = None,
     progress: Optional[Callable[[float, str], None]] = None,
 ) -> tuple[Path, list[str]]:
     """
-    整理翻拍 PDF：逐页裁纸边/纠偏/增强，输出 *_整理.pdf。
+    整理翻拍 PDF：逐页拉正/纠偏/增强，输出 *_整理.pdf。
     返回 (输出路径, 说明)。
     """
     path = Path(path).expanduser().resolve()
@@ -3690,7 +5449,7 @@ def enhance_phone_scan_pdf(
                     notes.append(f"第 {i + 1} 页跳过：{exc}")
                     continue
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            prepared, step_notes = prepare_phone_scan_image(img)
+            prepared, step_notes = prepare_phone_scan_image(img, mode=mode, tune=tune)
             _replace_page_with_image(doc, i, prepared, dpi=dpi)
             changed += 1
             for s in step_notes:
@@ -3716,6 +5475,8 @@ def enhance_phone_scan_file(
     password: str = "",
     *,
     dpi: int = 160,
+    mode: str = "magic",
+    tune: Optional[ScanTune] = None,
     progress: Optional[Callable[[float, str], None]] = None,
 ) -> tuple[Path, list[str]]:
     """整理翻拍图片或 PDF，统一输出 PDF。"""
@@ -3724,8 +5485,9 @@ def enhance_phone_scan_file(
     if suf in IMAGE_EXTENSIONS:
         if progress:
             progress(0.2, f"处理图片 {path.name}")
-        with Image.open(path) as im:
-            prepared, step_notes = prepare_phone_scan_image(im)
+        prepared, step_notes = prepare_phone_scan_image(
+            open_user_image(path), mode=mode, tune=tune
+        )
         out = (
             Path(output_path).expanduser().resolve()
             if output_path
@@ -3757,7 +5519,13 @@ def enhance_phone_scan_file(
         return out, ["图片已整理成 PDF"] + step_notes
     if suf == ".pdf":
         return enhance_phone_scan_pdf(
-            path, output_path=output_path, password=password, dpi=dpi, progress=progress
+            path,
+            output_path=output_path,
+            password=password,
+            dpi=dpi,
+            mode=mode,
+            tune=tune,
+            progress=progress,
         )
     raise ValueError(f"不支持的文件类型：{path.name}")
 
@@ -5964,7 +7732,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     prog.pack(fill=tk.X, pady=(0, 4))
 
     status_var = tk.StringVar(
-        value="就绪。拖入文件后可选下方意图，或切换页签只用其中一项功能。"
+        value="就绪。把文件拖到上方列表，在下方页签里选择要做的事。"
     )
     ttk.Label(prog_frame, textvariable=status_var).pack(anchor=tk.W)
 
@@ -6103,11 +7871,6 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     def update_primary_action() -> None:
         """按当前页签刷新主按钮文案、任务摘要与提示（实现见后文赋值）。"""
         impl = globals_ui.get("update_primary_action_impl")
-        if callable(impl):
-            impl()
-
-    def refresh_intent_chips() -> None:
-        impl = globals_ui.get("refresh_intent_chips_impl")
         if callable(impl):
             impl()
 
@@ -7103,6 +8866,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     refresh_office_engine_tip()
 
     _layout_resize_job: dict[str, str | None] = {"id": None}
+    layout_state: dict[str, bool] = {"scan_open": False}
 
     def refresh_adaptive_layout(_event=None) -> None:
         """按当前窗口高度夹紧选项区，保证文件列表与底栏始终够用。"""
@@ -7127,6 +8891,9 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                 list_floor = 200
             else:
                 list_floor = 220
+            # 翻拍预览展开时，把列表区抬高，给画布和滑杆留位置；选项区可以滚动
+            if layout_state.get("scan_open"):
+                list_floor = max(list_floor, 430 if win_h >= 800 else 380)
             notebook_chrome = 36
             pad = 24
             remaining = win_h - chrome - notebook_chrome - pad
@@ -7138,6 +8905,9 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                 opt_budget = max(opt_min, opt_budget)
             else:
                 opt_budget = max(80, remaining - list_floor)
+            if layout_state.get("scan_open"):
+                # 预览展开时选项区让出高度，保证画布不是一条细缝
+                opt_budget = min(opt_budget, 200 if win_h >= 800 else 150)
             for body, canvas in zip(scroll_tab_bodies, scroll_tab_canvases):
                 try:
                     need = max(1, int(body.winfo_reqheight()))
@@ -7159,6 +8929,9 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                     log.configure(height=5)
             except Exception:
                 pass
+            fit_scan = _layout_api.get("fit_scan")
+            if callable(fit_scan):
+                fit_scan()
         except Exception:
             pass
 
@@ -7286,14 +9059,18 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     intake_row.pack(fill=tk.X)
     enhance_scan_btn = ttk.Button(intake_row, text="一键整理翻拍件")
     enhance_scan_btn.pack(side=tk.LEFT)
+    scan_preview_btn = ttk.Button(intake_row, text="看翻拍效果")
+    scan_preview_btn.pack(side=tk.LEFT, padx=(6, 0))
     inbox_open_btn = ttk.Button(intake_row, text="打开收件夹")
     inbox_open_btn.pack(side=tk.LEFT, padx=(6, 0))
     inbox_import_btn = ttk.Button(intake_row, text="从收件夹导入")
     inbox_import_btn.pack(side=tk.LEFT, padx=(6, 0))
     _inbox_hint = (
-        "微信/数据线存到「文档\\PDF律卷王-手机传入」，点导入；翻拍件先整理再 OCR/脱敏。"
+        "微信/数据线存到「文档\\PDF律卷王-手机传入」，点导入。"
+        "选中图片，或点「看翻拍效果」，右侧才出现预览，可拖边框裁边。"
         if sys.platform.startswith("win")
-        else "隔空投送/微信存到「文档/PDF律卷王-手机传入」，点导入；翻拍件先整理再 OCR/脱敏。"
+        else "隔空投送/微信存到「文档/PDF律卷王-手机传入」，点导入。"
+        "选中图片，或点「看翻拍效果」，右侧才出现预览，可拖边框裁边。"
     )
     track_wrap_label(
         ttk.Label(
@@ -7389,6 +9166,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         redact_preview_btn,
         ocr_setup_btn,
         enhance_scan_btn,
+        scan_preview_btn,
         inbox_open_btn,
         inbox_import_btn,
     ):
@@ -7412,9 +9190,84 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     )
     file_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
+    # 按钮行先占住底部，避免被右侧预览的高度挤出窗口
+    list_bottom = ttk.Frame(file_frame)
+    list_bottom.pack(side=tk.BOTTOM, fill=tk.X)
+
+    content_row = ttk.Frame(file_frame)
+    content_row.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
     # 拖放高亮边框容器
-    drop_border = tk.Frame(file_frame, bg="#C8CDD5", padx=2, pady=2)
-    drop_border.pack(fill=tk.BOTH, expand=True)
+    drop_border = tk.Frame(content_row, bg="#C8CDD5", padx=2, pady=2)
+    drop_border.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+    scan_col = ttk.LabelFrame(content_row, text="翻拍预览", padding=4)
+    # 滑杆和按钮先占底部，画布只吃剩下的高度，避免把「清空 / 上移」挤没
+    scan_controls = ttk.Frame(scan_col)
+    scan_controls.pack(side=tk.BOTTOM, fill=tk.X)
+    scan_canvas = tk.Canvas(
+        scan_col,
+        width=268,
+        height=160,
+        highlightthickness=1,
+        highlightbackground="#C8CDD5",
+        bg="#F4F5F7",
+        cursor="crosshair",
+    )
+    scan_canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+    scan_note_var = tk.StringVar(value="")
+    scan_effect_lbl = ttk.Label(scan_controls)
+    scan_whiten_var = tk.IntVar(value=86)
+    scan_lines_var = tk.IntVar(value=80)
+    scan_crease_var = tk.IntVar(value=72)
+    scan_sharp_var = tk.IntVar(value=40)
+    scan_mode_var = tk.StringVar(value="magic")
+    scan_mode_label = tk.StringVar(value="智能增强")
+
+    def _scan_scale_at(row: int, col: int, caption: str, variable: tk.IntVar) -> None:
+        ttk.Label(scale_grid, text=caption).grid(row=row, column=col, sticky=tk.W)
+        ttk.Scale(
+            scale_grid,
+            from_=0,
+            to=100,
+            variable=variable,
+            command=lambda _v: schedule_scan_effect(),
+        ).grid(row=row, column=col + 1, sticky=tk.EW, padx=(2, 6))
+
+    scale_grid = ttk.Frame(scan_controls)
+    scale_grid.pack(fill=tk.X, pady=(2, 0))
+    scale_grid.columnconfigure(1, weight=1)
+    scale_grid.columnconfigure(3, weight=1)
+    _scan_scale_at(0, 0, "去格线", scan_lines_var)
+    _scan_scale_at(0, 2, "纸面变白", scan_whiten_var)
+    _scan_scale_at(1, 0, "去折痕", scan_crease_var)
+    _scan_scale_at(1, 2, "锐化", scan_sharp_var)
+    mode_row = ttk.Frame(scan_controls)
+    mode_row.pack(fill=tk.X, pady=(4, 0))
+    ttk.Label(mode_row, text="效果", width=8).pack(side=tk.LEFT)
+    scan_mode_box = ttk.Combobox(
+        mode_row,
+        textvariable=scan_mode_label,
+        values=[label for _key, label in SCAN_LOOK_CHOICES],
+        width=10,
+        state="readonly",
+    )
+    scan_mode_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    scan_btn_row = ttk.Frame(scan_controls)
+    scan_btn_row.pack(fill=tk.X, pady=(6, 0))
+    scan_crop_btn = ttk.Button(scan_btn_row, text="调整裁边")
+    scan_crop_btn.pack(side=tk.LEFT)
+    scan_left_btn = ttk.Button(scan_btn_row, text="左转", width=4)
+    scan_left_btn.pack(side=tk.LEFT, padx=(4, 0))
+    scan_right_btn = ttk.Button(scan_btn_row, text="右转", width=4)
+    scan_right_btn.pack(side=tk.LEFT, padx=(4, 0))
+    scan_go_btn = ttk.Button(scan_btn_row, text="按此整理")
+    scan_go_btn.pack(side=tk.RIGHT)
+    scan_hide_btn = ttk.Button(scan_btn_row, text="收起", width=4)
+    scan_hide_btn.pack(side=tk.RIGHT, padx=(0, 4))
+    extra_busy_buttons.extend(
+        [scan_crop_btn, scan_left_btn, scan_right_btn, scan_go_btn, scan_hide_btn]
+    )
 
     list_inner = tk.Frame(drop_border)
     list_inner.pack(fill=tk.BOTH, expand=True)
@@ -7438,7 +9291,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     empty_hint = tk.Label(
         list_inner,
         text="将 PDF / 图片 / Word·Excel·PPT 或文件夹拖到此处\n"
-        "全部进入同一列表（带类型标记），拖入后可选「接下来想做什么」",
+        "全部进入同一列表（带类型标记），在下方页签选择要做的事",
         fg="#888888",
         bg=list_bg,
         justify=tk.CENTER,
@@ -7454,7 +9307,584 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         pady=8,
     )
 
-    btn_row = ttk.Frame(file_frame)
+    scan_user_quads: dict[
+        str,
+        tuple[
+            tuple[float, float],
+            tuple[float, float],
+            tuple[float, float],
+            tuple[float, float],
+        ],
+    ] = {}
+    scan_turns: dict[str, int] = {}
+    scan_view: dict[str, object] = {
+        "path": None,
+        "image": None,
+        "photo": None,
+        "effect": None,
+        "scale": 1.0,
+        "ox": 0,
+        "oy": 0,
+        "quad": ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
+        "auto": (0.0, 0.0, 1.0, 1.0),
+        "drag": None,
+        "token": 0,
+        "effect_job": None,
+        "show": "result",
+        "result_image": None,
+    }
+
+    def _scan_key(path: Path) -> str:
+        try:
+            return str(path.resolve())
+        except Exception:
+            return str(path)
+
+    def _current_scan_mode() -> str:
+        label = scan_mode_label.get()
+        for key, text in SCAN_LOOK_CHOICES:
+            if text == label:
+                return key
+        return _normalize_scan_mode(scan_mode_var.get())
+
+    def current_scan_tune(path: Optional[Path] = None) -> ScanTune:
+        quad = None
+        key = ""
+        if path is not None:
+            key = _scan_key(path)
+            if scan_view.get("path") == key:
+                quad = _normalize_quad(scan_view.get("quad"))
+            elif key in scan_user_quads:
+                quad = _normalize_quad(scan_user_quads[key])
+        return ScanTune(
+            quad=quad,
+            whiten=int(scan_whiten_var.get()),
+            lines=int(scan_lines_var.get()),
+            crease=int(scan_crease_var.get()),
+            sharp=int(scan_sharp_var.get()),
+            turns=int(scan_turns.get(key, 0)) if path is not None else 0,
+        ).clamped()
+
+    def _scan_target() -> Optional[Path]:
+        try:
+            selected = [files[i] for i in listbox.curselection() if 0 <= i < len(files)]
+        except Exception:
+            selected = []
+        pool = selected or list(files)
+        for path in pool:
+            kind = path_kind(path)
+            if kind in (KIND_IMAGE, KIND_PDF):
+                return path
+        return None
+
+    def _load_scan_rgb(path: Path, password: str = "") -> Image.Image:
+        if path.suffix.lower() in IMAGE_EXTENSIONS:
+            rgb = open_user_image(path).convert("RGB")
+        else:
+            doc = _open_doc(path, password)
+            try:
+                if doc.page_count < 1:
+                    raise ValueError("PDF 没有页面")
+                pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(1.35, 1.35), alpha=False)
+                rgb = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            finally:
+                doc.close()
+        rgb.thumbnail((1400, 1400), _PIL_BICUBIC)
+        return rgb
+
+    def _scan_quad() -> tuple[
+        tuple[float, float],
+        tuple[float, float],
+        tuple[float, float],
+        tuple[float, float],
+    ]:
+        quad = _normalize_quad(scan_view.get("quad"))
+        if quad is None:
+            return ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+        return quad
+
+    def _scan_layout() -> Optional[tuple[float, float, float, float, float]]:
+        image = scan_view.get("image")
+        if not isinstance(image, Image.Image):
+            return None
+        cw = max(1, int(scan_canvas.winfo_width() or scan_canvas.cget("width")))
+        ch = max(1, int(scan_canvas.winfo_height() or scan_canvas.cget("height")))
+        iw, ih = image.size
+        scale = min((cw - 16) / max(iw, 1), (ch - 16) / max(ih, 1))
+        scale = max(0.01, scale)
+        dw, dh = max(1.0, iw * scale), max(1.0, ih * scale)
+        ox = (cw - dw) / 2
+        oy = (ch - dh) / 2
+        scan_view["scale"] = scale
+        scan_view["ox"] = ox
+        scan_view["oy"] = oy
+        return scale, ox, oy, dw, dh
+
+    def _quad_screen(
+        quad: tuple[tuple[float, float], ...],
+    ) -> list[tuple[float, float]]:
+        fit = scan_view.get("fit")
+        if isinstance(fit, tuple) and len(fit) == 4:
+            ox, oy, dw, dh = fit
+            return [(ox + x * dw, oy + y * dh) for x, y in quad]
+        layout = _scan_layout()
+        if layout is None:
+            return []
+        _scale, ox, oy, dw, dh = layout
+        return [(ox + x * dw, oy + y * dh) for x, y in quad]
+
+    def _draw_scan_crop() -> None:
+        image = scan_view.get("image")
+        if not isinstance(image, Image.Image):
+            scan_canvas.delete("all")
+            scan_canvas.create_text(
+                134,
+                int(scan_canvas.cget("height")) // 2,
+                text="选中列表里的图片\n或扫描 PDF",
+                fill="#888888",
+                justify=tk.CENTER,
+            )
+            return
+        layout = _scan_layout()
+        if layout is None:
+            return
+        _scale, ox, oy, dw, dh = layout
+        shown = image.resize((max(1, int(dw)), max(1, int(dh))), _PIL_BILINEAR)
+        from PIL import ImageTk
+
+        photo = ImageTk.PhotoImage(shown)
+        scan_view["photo"] = photo
+        scan_canvas.delete("all")
+        scan_canvas.create_image(ox, oy, image=photo, anchor=tk.NW, tags="scanphoto")
+        scan_view["fit"] = (ox, oy, dw, dh)
+        _draw_scan_overlay()
+
+    def _draw_scan_overlay() -> None:
+        fit = scan_view.get("fit")
+        if not isinstance(fit, tuple) or len(fit) != 4:
+            _draw_scan_crop()
+            return
+        ox, oy, dw, dh = fit
+        scan_canvas.delete("overlay")
+        screen = [
+            (ox + x * dw, oy + y * dh) for x, y in _scan_quad()
+        ]
+        if len(screen) != 4:
+            return
+        flat: list[float] = []
+        for px, py in screen:
+            flat.extend((px, py))
+        scan_canvas.create_polygon(
+            *flat, outline="white", fill="", width=4, tags="overlay"
+        )
+        scan_canvas.create_polygon(
+            *flat, outline="#DC2626", fill="", width=2, tags="overlay"
+        )
+        for index, (px, py) in enumerate(screen):
+            nxt = screen[(index + 1) % 4]
+            mx, my = (px + nxt[0]) / 2, (py + nxt[1]) / 2
+            scan_canvas.create_oval(
+                mx - 4, my - 4, mx + 4, my + 4, fill="white", outline="#DC2626", tags="overlay"
+            )
+            scan_canvas.create_oval(
+                px - 6, py - 6, px + 6, py + 6, fill="#DC2626", outline="white", tags="overlay"
+            )
+
+    def _hit_scan_quad(x: float, y: float) -> Optional[tuple[str, int]]:
+        screen = _quad_screen(_scan_quad())
+        if len(screen) != 4:
+            return None
+        for index, (px, py) in enumerate(screen):
+            if math.hypot(x - px, y - py) <= 12:
+                return ("corner", index)
+        for index, (px, py) in enumerate(screen):
+            nxt = screen[(index + 1) % 4]
+            mx, my = (px + nxt[0]) / 2, (py + nxt[1]) / 2
+            if math.hypot(x - mx, y - my) <= 10:
+                return ("edge", index)
+        if _point_in_quad(x, y, screen):
+            return ("move", 0)
+        return None
+
+    def _shift_quad(
+        quad: tuple[tuple[float, float], ...],
+        indexes: tuple[int, ...],
+        dx: float,
+        dy: float,
+    ) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]:
+        limited_x = dx
+        limited_y = dy
+        for index in indexes:
+            x, y = quad[index]
+            if limited_x > 0:
+                limited_x = min(limited_x, 1.0 - x)
+            else:
+                limited_x = max(limited_x, -x)
+            if limited_y > 0:
+                limited_y = min(limited_y, 1.0 - y)
+            else:
+                limited_y = max(limited_y, -y)
+        moved = [list(point) for point in quad]
+        for index in indexes:
+            moved[index][0] += limited_x
+            moved[index][1] += limited_y
+        return (
+            (moved[0][0], moved[0][1]),
+            (moved[1][0], moved[1][1]),
+            (moved[2][0], moved[2][1]),
+            (moved[3][0], moved[3][1]),
+        )
+
+    def _on_scan_press(event) -> None:
+        if scan_view.get("show") != "crop":
+            return
+        hit = _hit_scan_quad(event.x, event.y)
+        if hit is None:
+            return
+        scan_view["drag"] = (hit[0], hit[1], event.x, event.y, _scan_quad())
+
+    def _on_scan_drag(event) -> None:
+        drag = scan_view.get("drag")
+        image = scan_view.get("image")
+        if not isinstance(drag, tuple) or len(drag) != 5 or not isinstance(image, Image.Image):
+            return
+        kind, index, x0, y0, origin = drag
+        fit = scan_view.get("fit")
+        if not isinstance(fit, tuple) or len(fit) != 4 or not isinstance(origin, tuple):
+            return
+        _ox, _oy, dw, dh = fit
+        dx = (event.x - x0) / max(dw, 1)
+        dy = (event.y - y0) / max(dh, 1)
+        if kind == "move":
+            moved = _shift_quad(origin, (0, 1, 2, 3), dx, dy)
+        elif kind == "edge":
+            moved = _shift_quad(origin, (int(index), (int(index) + 1) % 4), dx, dy)
+        else:
+            moved = _shift_quad(origin, (int(index),), dx, dy)
+        if _normalize_quad(moved) is None:
+            return
+        scan_view["quad"] = moved
+        _draw_scan_overlay()
+
+    def _quad_changed(a: object, b: object) -> bool:
+        left = _normalize_quad(a)
+        right = _normalize_quad(b)
+        if left is None or right is None:
+            return left != right
+        return any(
+            abs(p[axis] - q[axis]) > 0.008 for p, q in zip(left, right) for axis in (0, 1)
+        )
+
+    def _on_scan_release(_event=None) -> None:
+        if not scan_view.get("drag"):
+            return
+        scan_view["drag"] = None
+        key = scan_view.get("path")
+        quad = _normalize_quad(scan_view.get("quad"))
+        auto = scan_view.get("auto")
+        if isinstance(key, str) and quad is not None:
+            if _quad_changed(quad, auto):
+                scan_user_quads[key] = quad
+            elif key in scan_user_quads:
+                scan_user_quads.pop(key, None)
+
+    def _fit_on_scan_canvas(image: Image.Image):
+        from PIL import ImageTk
+
+        cw = max(1, int(scan_canvas.winfo_width() or scan_canvas.cget("width")))
+        ch = max(1, int(scan_canvas.winfo_height() or scan_canvas.cget("height")))
+        iw, ih = image.size
+        scale = min((cw - 12) / max(iw, 1), (ch - 12) / max(ih, 1))
+        scale = max(0.01, scale)
+        dw, dh = max(1, int(iw * scale)), max(1, int(ih * scale))
+        shown = image.resize((dw, dh), _PIL_BILINEAR)
+        photo = ImageTk.PhotoImage(shown)
+        scan_view["photo"] = photo
+        scan_canvas.delete("all")
+        scan_canvas.create_image((cw - dw) // 2, (ch - dh) // 2, image=photo, anchor=tk.NW)
+        return dw, dh, (cw - dw) // 2, (ch - dh) // 2, scale
+
+    def _draw_scan_result() -> None:
+        image = scan_view.get("result_image")
+        if not isinstance(image, Image.Image):
+            scan_canvas.delete("all")
+            scan_canvas.create_text(
+                134,
+                int(scan_canvas.cget("height")) // 2,
+                text="正在生成整理结果…",
+                fill="#888888",
+            )
+            return
+        _fit_on_scan_canvas(image)
+
+    def schedule_scan_effect() -> None:
+        job = scan_view.get("effect_job")
+        if job:
+            try:
+                root.after_cancel(job)  # type: ignore[arg-type]
+            except Exception:
+                pass
+        scan_view["effect_job"] = root.after(220, _run_scan_effect)
+
+    def _run_scan_effect() -> None:
+        image = scan_view.get("image")
+        if not isinstance(image, Image.Image):
+            scan_effect_lbl.configure(image="", text="整理效果会显示在这里")
+            return
+        token = int(scan_view.get("token") or 0) + 1
+        scan_view["token"] = token
+        tune = ScanTune(
+            quad=_normalize_quad(scan_view.get("quad")),
+            whiten=int(scan_whiten_var.get()),
+            lines=int(scan_lines_var.get()),
+            crease=int(scan_crease_var.get()),
+            sharp=int(scan_sharp_var.get()),
+            turns=0,
+        ).clamped()
+        mode = _current_scan_mode()
+        scan_mode_var.set(mode)
+        sample = image.copy()
+
+        def work() -> None:
+            try:
+                sample.thumbnail((720, 720), _PIL_BILINEAR)
+                out, notes = prepare_phone_scan_image(sample, mode, tune)
+            except Exception as exc:
+                def fail() -> None:
+                    if scan_view.get("token") == token:
+                        scan_note_var.set(f"预览失败：{exc}")
+                root.after(0, fail)
+                return
+
+            def apply() -> None:
+                if scan_view.get("token") != token:
+                    return
+                scan_view["result_image"] = out
+                scan_view["effect_notes"] = notes
+                if scan_view.get("show") == "crop":
+                    return
+                _draw_scan_result()
+                hint = "、".join(notes[:4])
+                scan_note_var.set("这是整理结果。要改纸边点「调整裁边」。 " + hint)
+
+            root.after(0, apply)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _auto_scan_quad(rgb: Image.Image) -> tuple[
+        tuple[float, float],
+        tuple[float, float],
+        tuple[float, float],
+        tuple[float, float],
+    ]:
+        detected = None
+        try:
+            detected = _detect_document_quad(rgb)
+        except Exception:
+            detected = None
+        if detected:
+            quad = _normalize_quad(_quad_to_fractions(detected, rgb.size))
+            if quad is not None:
+                return quad
+        try:
+            box = _paper_color_bbox(rgb)
+        except Exception:
+            box = None
+        frac = _box_to_fractions(box, rgb.size) if box else (0.0, 0.0, 1.0, 1.0)
+        return _rect_to_quad(frac)
+
+    def update_scan_preview(*_args) -> None:
+        if not layout_state.get("scan_open"):
+            return
+        path = _scan_target()
+        if path is None:
+            scan_view["path"] = None
+            scan_view["image"] = None
+            scan_view["token"] = int(scan_view.get("token") or 0) + 1
+            scan_view["result_image"] = None
+            _draw_scan_crop()
+            scan_note_var.set("选中图片或扫描 PDF，这里直接看整理结果。")
+            return
+        key = _scan_key(path)
+        if scan_view.get("path") == key and isinstance(scan_view.get("image"), Image.Image):
+            if scan_view.get("show") == "crop":
+                _draw_scan_crop()
+            else:
+                _draw_scan_result()
+            return
+        token = int(scan_view.get("token") or 0) + 1
+        scan_view["token"] = token
+        scan_note_var.set(f"正在读取 {path.name} …")
+        password = open_password_var.get()
+        turns = int(scan_turns.get(key, 0))
+
+        def work() -> None:
+            try:
+                rgb = _rotate_quarters(_load_scan_rgb(path, password), turns)
+                auto = _auto_scan_quad(rgb)
+            except Exception as exc:
+                def fail() -> None:
+                    if scan_view.get("token") == token:
+                        scan_note_var.set(f"无法预览：{exc}")
+                root.after(0, fail)
+                return
+
+            def apply() -> None:
+                if scan_view.get("token") != token:
+                    return
+                saved = _normalize_quad(scan_user_quads.get(key))
+                scan_view["path"] = key
+                scan_view["image"] = rgb
+                scan_view["auto"] = auto
+                scan_view["quad"] = saved or auto
+                scan_view["result_image"] = None
+                if scan_view.get("show") == "crop":
+                    _draw_scan_crop()
+                else:
+                    _draw_scan_result()
+                schedule_scan_effect()
+
+            root.after(0, apply)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    scan_hold: dict[str, object] = {"pinned": False, "dismissed": None}
+
+    def _selection_paths() -> list[Path]:
+        try:
+            return [files[i] for i in listbox.curselection() if 0 <= i < len(files)]
+        except Exception:
+            return []
+
+    def _selection_key() -> tuple[str, ...]:
+        return tuple(_scan_key(p) for p in _selection_paths())
+
+    def fit_scan_canvas() -> None:
+        if not layout_state.get("scan_open"):
+            return
+        try:
+            if not isinstance(scan_view.get("image"), Image.Image):
+                _draw_scan_crop()
+            elif scan_view.get("show") == "crop":
+                _draw_scan_crop()
+            else:
+                _draw_scan_result()
+        except Exception:
+            pass
+
+    _layout_api["fit_scan"] = fit_scan_canvas
+
+    def set_scan_panel(show: bool) -> None:
+        show = bool(show)
+        mapped = bool(scan_col.winfo_ismapped())
+        layout_state["scan_open"] = show
+        try:
+            scan_preview_btn.configure(text="收起预览" if show else "看翻拍效果")
+        except Exception:
+            pass
+        if show and not mapped:
+            scan_col.pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
+        elif not show and mapped:
+            scan_col.pack_forget()
+        if show != mapped:
+            refresh_adaptive_layout()
+            root.after_idle(fit_scan_canvas)
+        if show:
+            update_scan_preview()
+
+    def sync_scan_panel(_event=None, *, force: str | None = None) -> None:
+        """翻拍预览只在整理翻拍件时出现。force 为 open / close 时来自按钮。"""
+        if force == "open":
+            scan_hold["pinned"] = True
+            scan_hold["dismissed"] = None
+            set_scan_panel(True)
+            return
+        if force == "close":
+            scan_hold["pinned"] = False
+            scan_hold["dismissed"] = _selection_key()
+            set_scan_panel(False)
+            return
+        if scan_hold.get("pinned"):
+            set_scan_panel(True)
+            return
+        selected = _selection_paths()
+        if not selected:
+            if not layout_state.get("scan_open"):
+                return
+            has_image = any(path_kind(p) == KIND_IMAGE for p in files)
+            if has_image:
+                update_scan_preview()
+            else:
+                set_scan_panel(False)
+            return
+        if any(path_kind(p) == KIND_IMAGE for p in selected):
+            if scan_hold.get("dismissed") == _selection_key():
+                return
+            scan_hold["dismissed"] = None
+            set_scan_panel(True)
+            return
+        set_scan_panel(False)
+
+    def toggle_scan_from_intake() -> None:
+        if layout_state.get("scan_open"):
+            sync_scan_panel(force="close")
+        else:
+            sync_scan_panel(force="open")
+
+    def reset_scan_crop() -> None:
+        key = scan_view.get("path")
+        auto = _normalize_quad(scan_view.get("auto"))
+        if isinstance(key, str):
+            scan_user_quads.pop(key, None)
+        if auto is not None:
+            scan_view["quad"] = auto
+            if scan_view.get("show") == "crop":
+                _draw_scan_crop()
+            schedule_scan_effect()
+
+    def toggle_scan_crop() -> None:
+        scan_view["show"] = "crop" if scan_view.get("show") != "crop" else "result"
+        if scan_view.get("show") == "crop":
+            scan_crop_btn.configure(text="看效果")
+            _draw_scan_crop()
+            scan_note_var.set("拖红点贴住纸的四角。拖白点移动整条边，拖框内整体移动。")
+        else:
+            scan_crop_btn.configure(text="调整裁边")
+            schedule_scan_effect()
+            _draw_scan_result()
+
+    def rotate_scan(delta: int) -> None:
+        key = scan_view.get("path")
+        if not isinstance(key, str):
+            return
+        scan_turns[key] = (int(scan_turns.get(key, 0)) + int(delta)) % 4
+        scan_user_quads.pop(key, None)
+        scan_view["path"] = None
+        scan_view["image"] = None
+        update_scan_preview()
+
+    def _on_scan_mode(_event=None) -> None:
+        scan_mode_var.set(_current_scan_mode())
+        schedule_scan_effect()
+
+    scan_canvas.bind("<ButtonPress-1>", _on_scan_press)
+    scan_canvas.bind("<B1-Motion>", _on_scan_drag)
+    scan_canvas.bind("<ButtonRelease-1>", _on_scan_release)
+    def _on_scan_canvas_configure(_event=None) -> None:
+        if scan_view.get("drag"):
+            return
+        if scan_view.get("show") == "crop":
+            _draw_scan_crop()
+        else:
+            _draw_scan_result()
+
+    scan_canvas.bind("<Configure>", _on_scan_canvas_configure)
+    scan_crop_btn.configure(command=toggle_scan_crop)
+    scan_left_btn.configure(command=lambda: rotate_scan(-1))
+    scan_right_btn.configure(command=lambda: rotate_scan(1))
+    scan_mode_box.bind("<<ComboboxSelected>>", _on_scan_mode)
+
+    btn_row = ttk.Frame(list_bottom)
     btn_row.pack(fill=tk.X, pady=(8, 0))
 
     count_var = tk.StringVar(value="共 0 个文件")
@@ -7551,11 +9981,14 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         except Exception:
             pass
         try:
+            sync_scan_panel()
+        except Exception:
+            pass
+        try:
             refresh_security_warning()
         except Exception:
             pass
         update_primary_action()
-        refresh_intent_chips()
 
     def add_paths(
         raw_paths: Iterable[str | Path],
@@ -7649,7 +10082,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                 announce=(
                     f"检测到 {len(sensitive_new)} 个加密/受限 PDF，"
                     "已自动改为「保留原文件密码」（涉密更稳妥）。"
-                    "若确认可明文分享，请手动改回「移除」或点意图「去掉密码」。"
+                    "若确认可明文分享，请在「压缩与安全」里改回「移除密码与权限限制」。"
                 ),
             )
             parts.append("已改输出安全为「保留密码」")
@@ -7684,7 +10117,6 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                     )
 
         if added_pdf or convert_added:
-            refresh_intent_chips()
             update_primary_action()
 
         return {
@@ -8107,13 +10539,6 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                 btn.configure(state=proc_state)
             except Exception:
                 pass
-        chips = globals_ui.get("intent_chip_btns")
-        if isinstance(chips, dict):
-            for btn in chips.values():
-                try:
-                    btn.configure(state=proc_state)
-                except Exception:
-                    pass
 
     def ensure_can_process(action: str = "处理") -> bool:
         st = refresh_license_state()
@@ -8267,13 +10692,6 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                 btn.configure(state=state)
             except Exception:
                 pass
-        chips = globals_ui.get("intent_chip_btns")
-        if isinstance(chips, dict):
-            for btn in chips.values():
-                try:
-                    btn.configure(state=state)
-                except Exception:
-                    pass
         try:
             license_btn.configure(state=tk.NORMAL)
         except Exception:
@@ -9516,8 +11934,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         paths = filedialog.askopenfilenames(
             title="选择图片或办公文档（Word / Excel / PPT）",
             filetypes=[
-                ("图片与文档", "*.jpg *.jpeg *.png *.webp *.tif *.tiff *.bmp *.gif *.doc *.docx *.odt *.rtf *.xls *.xlsx *.csv *.ppt *.pptx"),
-                ("图片", "*.jpg *.jpeg *.png *.webp *.tif *.tiff *.bmp *.gif"),
+                ("图片与文档", "*.jpg *.jpeg *.png *.webp *.tif *.tiff *.bmp *.gif *.heic *.heif *.doc *.docx *.odt *.rtf *.xls *.xlsx *.csv *.ppt *.pptx"),
+                ("图片", "*.jpg *.jpeg *.png *.webp *.tif *.tiff *.bmp *.gif *.heic *.heif"),
                 ("办公文档", "*.doc *.docx *.odt *.rtf *.xls *.xlsx *.csv *.ppt *.pptx"),
                 ("所有文件", "*.*"),
             ],
@@ -9824,106 +12242,6 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         else:
             run_convert_primary()
 
-    def intent_goto_compress(preset: Optional[str] = None) -> None:
-        notebook.select(tab_compress)
-        if preset and preset in PRESETS:
-            try:
-                preset_combo.current(preset_keys.index(preset))
-                on_preset_selected()
-            except Exception:
-                pass
-        update_primary_action()
-
-    def intent_compress() -> None:
-        # 压小一点：若当前是「不压缩」则落到推荐档
-        target = "balanced" if preset_key_var.get() == "none" else preset_key_var.get()
-        if target == "none":
-            target = "balanced"
-        intent_goto_compress(target)
-
-    def intent_merge() -> None:
-        notebook.select(tab_merge)
-        update_primary_action()
-        if len(iter_pdfs()) >= 2:
-            status_var.set("已切换到合并：确认 PDF 顺序后点底部「合并 PDF」。")
-        else:
-            status_var.set("合并至少需要 2 个 PDF，请再添加文件。")
-
-    def intent_tools() -> None:
-        notebook.select(tab_tools)
-        update_primary_action()
-        status_var.set("已切换到整理与页码：勾选要做的项后点「开始整理」。")
-
-    def intent_unlock() -> None:
-        notebook.select(tab_compress)
-        try:
-            preset_combo.current(preset_keys.index("none"))
-            on_preset_selected()
-        except Exception:
-            mode_var.set("security")
-        # 明确意图：去掉密码（用户主动选择后才移除）
-        set_security_policy(
-            SECURITY_REMOVE,
-            announce="已设为「不压缩 + 移除密码」。请确认可明文分享后，点底部「开始处理」。",
-        )
-        update_primary_action()
-
-    def intent_convert() -> None:
-        notebook.select(tab_convert)
-        update_primary_action()
-        status_var.set("已切换到转换：点底部「开始转换」或本页按钮。")
-
-    # 意图芯片：加在文件列表按钮行下方（无文件时隐藏整行）
-    intent_wrap = ttk.Frame(file_frame)
-    intent_title = ttk.Label(
-        intent_wrap, text="接下来想做什么：", foreground="#555555"
-    )
-    intent_chips_row = ttk.Frame(intent_wrap)
-    intent_chip_btns: dict[str, ttk.Button] = {}
-    for key, label, cmd in (
-        ("compress", "压小一点", intent_compress),
-        ("merge", "合并这些", intent_merge),
-        ("tools", "加页码/整理", intent_tools),
-        ("unlock", "去掉密码", intent_unlock),
-        ("convert", "转成 PDF", intent_convert),
-    ):
-        btn = ttk.Button(intent_chips_row, text=label, command=cmd, width=12)
-        intent_chip_btns[key] = btn
-
-    def refresh_intent_chips_impl() -> None:
-        for child in intent_chips_row.winfo_children():
-            child.pack_forget()
-        pdfs = iter_pdfs()
-        convertibles = iter_images() + iter_office_docs()
-        show = bool(files)
-        if not show:
-            intent_wrap.pack_forget()
-            return
-        intent_wrap.pack(fill=tk.X, pady=(8, 0))
-        intent_title.pack(side=tk.LEFT, padx=(0, 6))
-        intent_chips_row.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        order: list[str] = []
-        if pdfs:
-            order.append("compress")
-            if len(pdfs) >= 2:
-                order.append("merge")
-            order.append("tools")
-            if any(
-                (file_security.get(f) or PdfSecurityInfo()).needs_password
-                or (file_security.get(f) or PdfSecurityInfo()).has_restrictions
-                or (file_security.get(f) or PdfSecurityInfo()).has_encryption
-                for f in pdfs
-            ):
-                order.append("unlock")
-        if convertibles:
-            order.append("convert")
-        if not order and files:
-            order.append("compress")
-        for key in order:
-            btn = intent_chip_btns.get(key)
-            if btn is not None:
-                btn.pack(side=tk.LEFT, padx=(0, 6))
-
     def run_lawyer_primary() -> None:
         mode_var.set("security")
         log_line("办案处理：不压缩画质，按办案页选项整理。")
@@ -10103,9 +12421,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             refresh_office_engine_tip()
 
     globals_ui["update_primary_action_impl"] = update_primary_action_impl
-    globals_ui["refresh_intent_chips_impl"] = refresh_intent_chips_impl
     globals_ui["run_primary_action_impl"] = run_primary_action_impl
-    globals_ui["intent_chip_btns"] = intent_chip_btns
 
     # 选项变化时刷新任务摘要
     for var in (
@@ -10142,7 +12458,6 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     notebook.bind("<<NotebookTabChanged>>", on_tab_changed)
     on_mode_changed()
     update_primary_action()
-    refresh_intent_chips()
 
     start_btn.configure(command=run_primary_action)
     result_btn.configure(command=open_result_location)
@@ -10190,7 +12505,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             dnd_state["ok"] = bool(ok)
             if ok:
                 empty_hint.configure(
-                    text="全部进入同一列表（带类型标记），拖入后可选「接下来想做什么」"
+                    text="将 PDF / 图片 / Word·Excel·PPT 或文件夹拖到此处\n"
+                    "全部进入同一列表（带类型标记），在下方页签选择要做的事"
                 )
             else:
                 empty_hint.configure(
@@ -10358,94 +12674,10 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         if not paths:
             messagebox.showinfo(APP_NAME, "请先添加翻拍 PDF 或图片。")
             return
-        # 预览第一份：整理前后对比
-        sample = paths[0]
-        dlg = tk.Toplevel(root)
-        dlg.title("整理翻拍件预览")
-        dlg.transient(root)
-        dlg.grab_set()
-        dlg.minsize(640, 420)
-        ttk.Label(
-            dlg,
-            text=f"将对 {len(paths)} 个文件做：裁纸边 → 纠偏 → 增强对比度。\n"
-            f"预览样本：{sample.name}",
-            wraplength=600,
-        ).pack(anchor=tk.W, padx=14, pady=(12, 6))
-        panes = ttk.Frame(dlg)
-        panes.pack(fill=tk.BOTH, expand=True, padx=14)
-        left = ttk.LabelFrame(panes, text="整理前", padding=4)
-        right = ttk.LabelFrame(panes, text="整理后", padding=4)
-        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
-        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        before_lbl = ttk.Label(left)
-        after_lbl = ttk.Label(right)
-        before_lbl.pack()
-        after_lbl.pack()
-        note_var = tk.StringVar(value="正在生成预览…")
-        ttk.Label(dlg, textvariable=note_var, foreground="#555555").pack(
-            anchor=tk.W, padx=14, pady=6
-        )
-        result = {"ok": False}
-        row = ttk.Frame(dlg)
-        row.pack(fill=tk.X, padx=14, pady=(0, 12))
-        go_btn = ttk.Button(row, text="确认整理全部", state=tk.DISABLED)
-        go_btn.pack(side=tk.RIGHT)
-        ttk.Button(row, text="取消", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 8))
-
-        preview_imgs: dict[str, object] = {}
-
-        def load_preview() -> None:
-            try:
-                from PIL import ImageTk
-
-                if sample.suffix.lower() in IMAGE_EXTENSIONS:
-                    with Image.open(sample) as im:
-                        before = im.convert("RGB")
-                        after, steps = prepare_phone_scan_image(before)
-                else:
-                    before = render_page_preview(
-                        sample, 0, open_password_var.get(), max_side=360
-                    )
-                    # 用较高分辨率做整理预览
-                    doc = _open_doc(sample, open_password_var.get())
-                    try:
-                        page = doc[0]
-                        pix = page.get_pixmap(
-                            matrix=pymupdf.Matrix(1.6, 1.6), alpha=False
-                        )
-                        src_img = Image.frombytes(
-                            "RGB", (pix.width, pix.height), pix.samples
-                        )
-                    finally:
-                        doc.close()
-                    after, steps = prepare_phone_scan_image(src_img)
-
-                def fit(im: Image.Image, side: int = 300) -> Image.Image:
-                    im = im.copy()
-                    im.thumbnail((side, side))
-                    return im
-
-                bf, af = fit(before), fit(after)
-                preview_imgs["b"] = ImageTk.PhotoImage(bf)
-                preview_imgs["a"] = ImageTk.PhotoImage(af)
-                before_lbl.configure(image=preview_imgs["b"])  # type: ignore[arg-type]
-                after_lbl.configure(image=preview_imgs["a"])  # type: ignore[arg-type]
-                note_var.set("预览步骤：" + "、".join(steps))
-                go_btn.configure(state=tk.NORMAL)
-            except Exception as exc:
-                note_var.set(f"预览失败：{exc}")
-
-        def confirm() -> None:
-            result["ok"] = True
-            dlg.destroy()
-
-        go_btn.configure(command=confirm)
-        dlg.after(60, load_preview)
-        dlg.wait_window()
-        if not result["ok"]:
-            return
         if busy.get():
             return
+        chosen_mode = _normalize_scan_mode(_current_scan_mode())
+        tunes = {_scan_key(src): current_scan_tune(src) for src in paths}
 
         def work() -> None:
             outputs: list[Path] = []
@@ -10467,9 +12699,11 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
                         src,
                         password=open_password_var.get(),
                         progress=_prog,
+                        mode=chosen_mode,
+                        tune=tunes.get(_scan_key(src)),
                     )
                     outputs.append(out)
-                    log_line(f"翻拍整理：{src.name} → {out.name}（{'；'.join(notes[:4])}）")
+                    log_line(f"翻拍整理：{src.name} → {out.name}（{'；'.join(notes[:6])}）")
                 except Exception as exc:
                     errors.append(f"{src.name}：{exc}")
                     log_line(f"翻拍整理失败：{src.name} — {exc}")
@@ -10555,15 +12789,18 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         refresh_inbox_status()
         n = int(info.get("added") or 0) + int(info.get("convert_added") or 0)
         log_line(f"从收件夹导入 {n} 个文件：{folder}")
+        if n:
+            fresh_keys = {p.resolve() for p in fresh}
+            listbox.selection_clear(0, tk.END)
+            for i, p in enumerate(files):
+                if p.resolve() in fresh_keys:
+                    listbox.selection_set(i)
+            if any(path_kind(p) == KIND_IMAGE for p in fresh):
+                sync_scan_panel()
         if n and messagebox.askyesno(
             APP_NAME,
             f"已导入 {n} 个文件。\n是否立即「一键整理翻拍件」？",
         ):
-            # 选中刚导入的项
-            listbox.selection_clear(0, tk.END)
-            for i, p in enumerate(files):
-                if p.resolve() in {x.resolve() for x in fresh}:
-                    listbox.selection_set(i)
             run_enhance_phone_scans()
 
     service_btn.configure(command=run_service_export)
@@ -10572,6 +12809,9 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     redact_preview_btn.configure(command=run_redact_preview_only)
     ocr_setup_btn.configure(command=show_ocr_install_dialog)
     enhance_scan_btn.configure(command=run_enhance_phone_scans)
+    scan_preview_btn.configure(command=toggle_scan_from_intake)
+    scan_hide_btn.configure(command=lambda: sync_scan_panel(force="close"))
+    scan_go_btn.configure(command=run_enhance_phone_scans)
     inbox_open_btn.configure(command=open_phone_inbox)
     inbox_import_btn.configure(command=import_from_phone_inbox)
     refresh_inbox_status()
@@ -10582,6 +12822,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     extra_busy_buttons.append(order_save_btn)
     refresh_recipe_combo()
     listbox.bind("<<ListboxSelect>>", update_merge_thumb, add="+")
+    listbox.bind("<<ListboxSelect>>", sync_scan_panel, add="+")
 
     process_buttons.extend(
         [

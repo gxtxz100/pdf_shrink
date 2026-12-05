@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.2.1)"
+        description: "Release tag (e.g. v2.3.1)"
         required: false
-        default: "v2.2.1"
+        default: "v2.3.1"
 
 permissions:
   contents: write
@@ -649,7 +649,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="${{ github.event.inputs.tag || 'v2.2.1' }}"
+            TAG="${{ github.event.inputs.tag || 'v2.3.1' }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -665,11 +665,13 @@ jobs:
 
             > **版权声明**：Copyright © 2026 唐学智 版权所有（保留所有权利）。
 
-            ### 本版本主要亮点（v2.2.1）
+            ### 本版本主要亮点（v2.3.1）
 
-            - **修复 Windows 无法启动**：去掉会损坏 `python312.dll` 的 `--strip`，改用 `--noupx`
-            - **修复 macOS 窗口内拖入文件**：拖放方法改为可靠覆盖注册，授权弹窗关闭后重新挂载拖放
-            - 承继 2.2.0：产品更名 PDF律卷王、一人一码授权、发码工具三端包
+            - **翻拍整理可先看再出片**：拖四角贴边、旋转，并调节去格线、纸面变白、去折痕、锐化；斜拍按四角拉正，尽量保留红章
+            - **iPhone HEIC 照片**：扩展名写成 `.jpeg` 也能打开
+            - **macOS 触控板拖入更稳**：松手前只有文件类型时也会接受拖放
+            - **界面更直接**：去掉与页签重复的「接下来想做什么」
+            - 承继 2.2.1：Windows 可启动、窗口内拖放；2.2.0 一人一码授权与发码工具
 
             ### 主程序下载（律师使用）
 
