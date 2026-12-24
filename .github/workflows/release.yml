@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.3.1)"
+        description: "Release tag (e.g. v2.4.0)"
         required: false
-        default: "v2.3.1"
+        default: "v2.4.0"
 
 permissions:
   contents: write
@@ -45,7 +45,7 @@ jobs:
       - name: Smoke test core compression & tkinterdnd2
         shell: pwsh
         run: |
-          python -c "import pymupdf, PIL, tkinterdnd2, pdf_shrink; print('Windows imports OK:', pdf_shrink.APP_VERSION, pdf_shrink.APP_COPYRIGHT)"
+          python -c "import pymupdf, PIL, docx, tkinterdnd2, pdf_shrink, ai_assistant; from pathlib import Path; assert Path('skills/legal-assistant/SKILL.md').is_file(); print('Windows imports OK:', pdf_shrink.APP_VERSION, pdf_shrink.APP_COPYRIGHT)"
 
       - name: Build Windows single-file .exe
         shell: pwsh
@@ -59,9 +59,13 @@ jobs:
             --name "PDFLvJuanWang-Windows-x64" `
             --icon "assets/icon.ico" `
             --add-data "assets/icon_app.png;assets" `
+            --add-data "skills;skills" `
             --version-file "assets/win_version_info.txt" `
             --hidden-import tkinterdnd2 `
+            --hidden-import ai_assistant `
+            --hidden-import docx `
             --collect-submodules tkinterdnd2 `
+            --collect-submodules docx `
             --noupx `
             --exclude-module pytest `
             --exclude-module unittest `
@@ -179,7 +183,11 @@ jobs:
           from pathlib import Path
           import pymupdf
           from PIL import Image
+          import docx
+          import ai_assistant
           import pdf_shrink
+          assert Path('skills/legal-assistant/SKILL.md').is_file()
+          assert ai_assistant.bundled_skill_dir() is not None
 
           tmp = Path(tempfile.mkdtemp())
           src = tmp / 'test.pdf'
@@ -209,6 +217,10 @@ jobs:
             --name "PDF律卷王" \
             --icon "assets/icon.icns" \
             --add-data "assets/icon_app.png:assets" \
+            --add-data "skills:skills" \
+            --hidden-import ai_assistant \
+            --hidden-import docx \
+            --collect-submodules docx \
             --target-arch "${{ matrix.arch }}" \
             --osx-bundle-identifier "cn.yinggui.pdflvjuanwang" \
             --strip \
@@ -500,6 +512,9 @@ jobs:
 
           MOUNTED_APP="$MOUNT_DIR/PDF律卷王.app"
           test -x "$MOUNTED_APP/Contents/MacOS/PDF律卷王"
+          SKILL_MD=$(find "$MOUNTED_APP" -path "*/skills/legal-assistant/SKILL.md" | head -n 1)
+          test -n "$SKILL_MD"
+          echo "Bundled skill: $SKILL_MD"
           SYMLINK_COUNT=$(find "$MOUNTED_APP" -type l | wc -l | tr -d ' ')
           echo "Symlinks preserved in mounted DMG: $SYMLINK_COUNT"
           test "$SYMLINK_COUNT" -gt 0
@@ -649,7 +664,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="${{ github.event.inputs.tag || 'v2.3.1' }}"
+            TAG="${{ github.event.inputs.tag || 'v2.4.0' }}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -665,13 +680,13 @@ jobs:
 
             > **版权声明**：Copyright © 2026 唐学智 版权所有（保留所有权利）。
 
-            ### 本版本主要亮点（v2.3.1）
+            ### 本版本主要亮点（v2.4.0）
 
-            - **翻拍整理可先看再出片**：拖四角贴边、旋转，并调节去格线、纸面变白、去折痕、锐化；斜拍按四角拉正，尽量保留红章
-            - **iPhone HEIC 照片**：扩展名写成 `.jpeg` 也能打开
-            - **macOS 触控板拖入更稳**：松手前只有文件类型时也会接受拖放
-            - **界面更直接**：去掉与页签重复的「接下来想做什么」
-            - 承继 2.2.1：Windows 可启动、窗口内拖放；2.2.0 一人一码授权与发码工具
+            - **AI 助手页**：填写 DeepSeek API Key 后，可用本机 AI 运行环境与内置律师助手起草文书
+            - **内置律师助手**：程序自带 skill，生成的 Word 保存到输出目录
+            - **法律检索**：可配置北大法宝、聚法 MCP
+            - **材料阅读**：程序抽取 PDF 文本；扫描件由助手直接阅读并自行判断
+            - 承继 2.3.1：翻拍整理可先看再出片；2.2.1 Windows 可启动、窗口内拖放；2.2.0 一人一码授权
 
             ### 主程序下载（律师使用）
 

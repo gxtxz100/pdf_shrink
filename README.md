@@ -36,7 +36,7 @@ cd pdf_shrink
 pip install -r requirements.txt
 ```
 
-依赖很少：仅 `pymupdf` 与 `Pillow`（本机已装可直接用）。办公文档转 PDF 另需本机安装 **LibreOffice**（推荐，可转 Word / Excel / PPT）；若只转 Word，也可使用 **Microsoft Word**。
+依赖：`pymupdf`、`Pillow`、`python-docx`（本机已装可直接用）。办公文档转 PDF 另需本机安装 **LibreOffice**（推荐，可转 Word / Excel / PPT）；若只转 Word，也可使用 **Microsoft Word**。AI 助手另需本机安装 **Claude Code**，并自备 DeepSeek API Key。
 
 ## 使用
 
@@ -69,7 +69,7 @@ python3 scripts/gen_license.py --id ZS001 --name 张三
 python3 scripts/gen_license.py --batch lawyers.csv --out codes.csv --expiry 2027-03-01
 ```
 
-界面分四个页签；**底部主按钮会跟随当前页签**，方便只用其中一项：
+界面分六个页签；**底部主按钮会跟随当前页签**，方便只用其中一项：
 
 | 页签 | 主按钮 | 功能 |
 |------|--------|------|
@@ -78,11 +78,21 @@ python3 scripts/gen_license.py --batch lawyers.csv --out codes.csv --expiry 2027
 | 整理与页码 | 开始整理 | 去空白页、旋转、页眉页脚/页码（不压画质） |
 | 图片 / 办公文档 | 开始转换 | 转换上方同一列表中的图片或 Word / Excel / PPT |
 | 办案 | 办案处理 | 水印、脱敏、OCR、送达导出等 |
+| AI 助手 | 询问助手 | 填写 DeepSeek API Key 后，用本机 Claude Code 与内置律师助手起草文书；可配置北大法宝、聚法 MCP |
 
 上方为**统一待处理列表**（PDF / 图片 / 办公文档带类型标记）。拖入后在下方页签选择要做的事。  
 压缩时若也要加页码等，需在压缩页勾选「同时应用整理与页码」。底部左侧为「将执行：…」，右侧仅主按钮与「打开结果位置」。「预览对比」在压缩页；关闭窗口即可退出。
 
 ## 更新说明
+
+### v2.4.0（2026-12-24）
+
+- **AI 助手页**：首次使用提示填写 DeepSeek API Key，Key 保存在本机 `~/.pdf_shrink_ai.json`。
+- **内置律师助手 skill**：随程序携带 `skills/legal-assistant`，运行时写入独立目录 `~/.pdf_lvjuanwang_ai/claude`，不改动用户自己的 `~/.claude`。
+- **调用本机 Claude Code**：通过 DeepSeek 的 Anthropic 兼容接口工作；可把当前列表文件交给助手，生成的 Word 放到输出目录。
+- **法律检索 MCP**：可在 AI 助手页填写北大法宝 Token、聚法 API Key，也可粘贴其他 MCP 的 JSON。凭证保存在本机 `~/.pdf_shrink_ai.json`。
+- **材料与权限**：列表文件会复制进本次会话目录；助手只能读写该会话目录和输出目录。加密 PDF 会尝试已记住的打开密码。程序只抽取 PDF 文本，扫描件由助手直接阅读并自行判断，不调用本机 OCR。
+- 本机需已安装 Claude Code。检查环境：`python3 pdf_shrink.py --ai-self-check`
 
 ### v2.3.1（2026-12-05）
 

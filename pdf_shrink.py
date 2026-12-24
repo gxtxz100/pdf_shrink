@@ -45,6 +45,7 @@ from license_core import (
     save_license_file,
     verify_license_code,
 )
+import ai_assistant
 
 try:
     import pymupdf
@@ -136,7 +137,7 @@ class ScanTune:
 
 APP_NAME = "PDF律卷王 · 文书减容"
 APP_BUNDLE_NAME = "PDF律卷王"
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.4.0"
 APP_EDITION = "广西瀛桂律师事务所专用版"
 APP_AUTHOR = "唐学智"
 APP_COPYRIGHT = "Copyright © 2026 唐学智 版权所有"
@@ -7112,6 +7113,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--gui", action="store_true", help="启动图形界面")
     parser.add_argument(
+        "--ai-self-check",
+        action="store_true",
+        help="检查 AI 助手环境（Claude Code、内置 skill、DeepSeek API Key）",
+    )
+    parser.add_argument(
+        "--run-legal-script",
+        nargs=argparse.REMAINDER,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "-v",
         "--version",
         action="version",
@@ -7589,7 +7600,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             "轻量 PDF 工具：压缩、合并拆分、页码、水印、脱敏、OCR、\n"
             "证据目录与书签、批量编号、电子送达导出。\n"
             "图片 / Word / Excel / PPT 可转 PDF（推荐安装 LibreOffice）。\n"
-            "办案页可分组折叠、记配方、脱敏预览、本案归集与电子送达一键导出。\n\n"
+            "办案页可分组折叠、记配方、脱敏预览、本案归集与电子送达一键导出。\n"
+            "AI 助手页可填写 DeepSeek API Key，调用本机 AI 运行环境与内置律师助手起草文书。\n\n"
             + "\n".join(lic_lines)
             + "\n\n"
             f"{APP_COPYRIGHT}\n"
@@ -7859,8 +7871,9 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     tab_tools = add_scrollable_tab("整理与页码")
     tab_lawyer = add_scrollable_tab("办案")
     tab_convert = add_scrollable_tab("图片 / 办公文档")
+    tab_ai = add_scrollable_tab("AI 助手")
 
-    TAB_KEYS = ("compress", "merge", "tools", "lawyer", "convert")
+    TAB_KEYS = ("compress", "merge", "tools", "lawyer", "convert", "ai")
 
     def current_tab_key() -> str:
         try:
@@ -8852,6 +8865,258 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             wraplength=820,
         )
     ).pack(anchor=tk.W, pady=(4, 0))
+
+    # ---- AI 助手页 ----
+    track_wrap_label(
+        ttk.Label(
+            tab_ai,
+            text="通过 DeepSeek API 起草法律文书。"
+            "已内置律师助手 skill。首次使用请填写 DeepSeek API Key；"
+            "可再配置北大法宝、聚法等法律检索 MCP。"
+            "卷宗内容会发送到 DeepSeek，检索词会发送到已接入的数据库，请勿处理不宜外传的材料。",
+            foreground="#555555",
+            wraplength=820,
+        )
+    ).pack(anchor=tk.W)
+    ai_status_var = tk.StringVar(value="正在检查 AI 助手环境…")
+    ttk.Label(tab_ai, textvariable=ai_status_var, foreground="#1D4ED8").pack(
+        anchor=tk.W, pady=(8, 0)
+    )
+    ai_key_row = ttk.Frame(tab_ai)
+    ai_key_row.pack(fill=tk.X, pady=(8, 0))
+    ai_set_key_btn = ttk.Button(ai_key_row, text="填写 / 更换 API Key")
+    ai_set_key_btn.pack(side=tk.LEFT)
+    ai_clear_key_btn = ttk.Button(ai_key_row, text="清除 Key")
+    ai_clear_key_btn.pack(side=tk.LEFT, padx=(6, 0))
+    ai_open_key_btn = ttk.Button(ai_key_row, text="打开 DeepSeek 开放平台")
+    ai_open_key_btn.pack(side=tk.LEFT, padx=(6, 0))
+    ai_stop_btn = ttk.Button(ai_key_row, text="停止", state=tk.DISABLED)
+    ai_stop_btn.pack(side=tk.LEFT, padx=(6, 0))
+    ai_mcp_row = ttk.Frame(tab_ai)
+    ai_mcp_row.pack(fill=tk.X, pady=(6, 0))
+    ai_mcp_btn = ttk.Button(ai_mcp_row, text="配置法律检索 MCP")
+    ai_mcp_btn.pack(side=tk.LEFT)
+    ai_pkulaw_btn = ttk.Button(ai_mcp_row, text="打开法宝控制台")
+    ai_pkulaw_btn.pack(side=tk.LEFT, padx=(6, 0))
+    ai_jufa_btn = ttk.Button(ai_mcp_row, text="打开聚法平台")
+    ai_jufa_btn.pack(side=tk.LEFT, padx=(6, 0))
+    ai_include_files_var = tk.BooleanVar(value=True)
+    ttk.Checkbutton(
+        tab_ai,
+        text="把上方列表中的文件交给助手（会复制到本次会话并抽取 PDF 文本）",
+        variable=ai_include_files_var,
+    ).pack(anchor=tk.W, pady=(8, 0))
+    ttk.Label(tab_ai, text="要助手做什么").pack(anchor=tk.W, pady=(8, 0))
+    ai_prompt = tk.Text(tab_ai, height=4, wrap=tk.WORD)
+    ai_prompt.pack(fill=tk.X, pady=(4, 0))
+    ai_prompt.insert(
+        "1.0",
+        "请根据案件材料起草一份法律文书。先说明文书类型和需要补充的事实。",
+    )
+    ttk.Label(tab_ai, text="助手回复").pack(anchor=tk.W, pady=(8, 0))
+    ai_reply = tk.Text(tab_ai, height=7, wrap=tk.WORD, state=tk.DISABLED)
+    ai_reply.pack(fill=tk.X, pady=(4, 0))
+    extra_busy_buttons.extend(
+        [
+            ai_set_key_btn,
+            ai_clear_key_btn,
+            ai_open_key_btn,
+            ai_mcp_btn,
+            ai_pkulaw_btn,
+            ai_jufa_btn,
+        ]
+    )
+    ai_job_holder: dict[str, object] = {"job": None}
+
+    def _ai_gui_text(text: str) -> str:
+        cleaned = str(text or "")
+        for old in ("Claude Code", "claude code", "Claude-Code", "claude-code"):
+            cleaned = cleaned.replace(old, "本机 AI 运行环境")
+        return cleaned
+
+    def set_ai_reply(text: str) -> None:
+        ai_reply.configure(state=tk.NORMAL)
+        ai_reply.delete("1.0", tk.END)
+        ai_reply.insert("1.0", _ai_gui_text(text))
+        ai_reply.configure(state=tk.DISABLED)
+
+    def refresh_ai_status() -> None:
+        try:
+            st = ai_assistant.runtime_status()
+        except Exception as exc:
+            ai_status_var.set(f"AI 助手环境检查失败：{exc}")
+            return
+        bits = [
+            "本机 AI 运行环境已就绪" if st.claude_path else "未找到本机 AI 运行环境",
+            "律师助手 skill 已就绪" if st.skill_ready else "skill 未就绪",
+            "API Key " + ai_assistant.mask_api_key(ai_assistant.get_api_key()),
+        ]
+        mcp_bits = ai_assistant.mcp_status_bits()
+        bits.append("MCP " + ("、".join(mcp_bits) if mcp_bits else "未配置"))
+        ai_status_var.set(" · ".join(bits))
+
+    def prompt_ai_api_key() -> bool:
+        dlg = tk.Toplevel(root)
+        dlg.title("DeepSeek API Key")
+        dlg.transient(root)
+        dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            frm,
+            text="请输入 DeepSeek API Key。Key 只保存在本机用户目录，不会写入安装包。",
+            wraplength=420,
+        ).pack(anchor=tk.W)
+        key_var = tk.StringVar(value=ai_assistant.get_api_key())
+        entry = ttk.Entry(frm, textvariable=key_var, width=52, show="*")
+        entry.pack(fill=tk.X, pady=(8, 0))
+        show_var = tk.BooleanVar(value=False)
+
+        def toggle_show() -> None:
+            entry.configure(show="" if show_var.get() else "*")
+
+        ttk.Checkbutton(frm, text="显示 Key", variable=show_var, command=toggle_show).pack(
+            anchor=tk.W, pady=(6, 0)
+        )
+        result = {"ok": False}
+
+        def save_and_close() -> None:
+            key = key_var.get().strip()
+            if not key:
+                messagebox.showinfo(APP_NAME, "请填写 DeepSeek API Key。", parent=dlg)
+                return
+            ai_assistant.set_api_key(key)
+            result["ok"] = True
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X, pady=(12, 0))
+        ttk.Button(btns, text="保存", command=save_and_close).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 8))
+        entry.focus_set()
+        dlg.grab_set()
+        root.wait_window(dlg)
+        refresh_ai_status()
+        return bool(result["ok"] and ai_assistant.get_api_key())
+
+    def clear_ai_api_key() -> None:
+        if not ai_assistant.get_api_key():
+            messagebox.showinfo(APP_NAME, "当前没有已保存的 API Key。")
+            return
+        if messagebox.askyesno(APP_NAME, "确定清除本机保存的 DeepSeek API Key？"):
+            ai_assistant.set_api_key("")
+            refresh_ai_status()
+
+    def open_deepseek_platform() -> None:
+        webbrowser.open(ai_assistant.DEEPSEEK_KEY_URL)
+
+    def open_pkulaw_console() -> None:
+        webbrowser.open(ai_assistant.PKULAW_CONSOLE_URL)
+
+    def open_jufa_profile() -> None:
+        webbrowser.open(ai_assistant.JUFA_PROFILE_URL)
+
+    def prompt_ai_mcp_settings() -> None:
+        cfg = ai_assistant.get_mcp_settings()
+        dlg = tk.Toplevel(root)
+        dlg.title("法律检索 MCP")
+        dlg.transient(root)
+        dlg.resizable(True, True)
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            frm,
+            text="填写你自己的北大法宝 Token 或聚法 API Key。凭证只保存在本机，不会写入安装包。",
+            wraplength=520,
+        ).pack(anchor=tk.W)
+
+        pkulaw_enable = tk.BooleanVar(value=bool(cfg.get("pkulaw_enabled")))
+        ttk.Checkbutton(frm, text="启用北大法宝 MCP", variable=pkulaw_enable).pack(
+            anchor=tk.W, pady=(10, 0)
+        )
+        ttk.Label(frm, text="北大法宝 Token").pack(anchor=tk.W, pady=(6, 0))
+        pkulaw_token = tk.StringVar(value=str(cfg.get("pkulaw_token") or ""))
+        pkulaw_entry = ttk.Entry(frm, textvariable=pkulaw_token, width=62, show="*")
+        pkulaw_entry.pack(fill=tk.X)
+        ttk.Label(frm, text="北大法宝服务地址（一般保持默认综合检索地址）").pack(
+            anchor=tk.W, pady=(6, 0)
+        )
+        pkulaw_url = tk.StringVar(value=str(cfg.get("pkulaw_url") or ai_assistant.PKULAW_DEFAULT_URL))
+        ttk.Entry(frm, textvariable=pkulaw_url, width=62).pack(fill=tk.X)
+
+        jufa_enable = tk.BooleanVar(value=bool(cfg.get("jufa_enabled")))
+        ttk.Checkbutton(frm, text="启用聚法 MCP", variable=jufa_enable).pack(
+            anchor=tk.W, pady=(12, 0)
+        )
+        ttk.Label(frm, text="聚法 API Key").pack(anchor=tk.W, pady=(6, 0))
+        jufa_key = tk.StringVar(value=str(cfg.get("jufa_api_key") or ""))
+        jufa_entry = ttk.Entry(frm, textvariable=jufa_key, width=62, show="*")
+        jufa_entry.pack(fill=tk.X)
+        jufa_all = tk.BooleanVar(value=bool(cfg.get("jufa_all_servers")))
+        ttk.Checkbutton(
+            frm,
+            text="同时接入聚法其余服务（企业、检察文书、开庭公告等）",
+            variable=jufa_all,
+        ).pack(anchor=tk.W, pady=(6, 0))
+
+        show_secret = tk.BooleanVar(value=False)
+
+        def toggle_secret() -> None:
+            shown = "" if show_secret.get() else "*"
+            pkulaw_entry.configure(show=shown)
+            jufa_entry.configure(show=shown)
+
+        ttk.Checkbutton(
+            frm, text="显示 Token / Key", variable=show_secret, command=toggle_secret
+        ).pack(anchor=tk.W, pady=(8, 0))
+
+        ttk.Label(
+            frm,
+            text="自定义 MCP JSON（可选，可粘贴其他数据库的 mcpServers 配置）",
+        ).pack(anchor=tk.W, pady=(10, 0))
+        custom_box = tk.Text(frm, height=6, wrap=tk.WORD)
+        custom_box.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+        custom_box.insert("1.0", str(cfg.get("custom_mcp_json") or ""))
+
+        def save_and_close() -> None:
+            payload = {
+                "pkulaw_enabled": bool(pkulaw_enable.get()),
+                "pkulaw_token": pkulaw_token.get().strip(),
+                "pkulaw_url": pkulaw_url.get().strip(),
+                "jufa_enabled": bool(jufa_enable.get()),
+                "jufa_api_key": jufa_key.get().strip(),
+                "jufa_all_servers": bool(jufa_all.get()),
+                "custom_mcp_json": custom_box.get("1.0", tk.END).strip(),
+            }
+            if payload["pkulaw_enabled"] and not payload["pkulaw_token"]:
+                messagebox.showinfo(APP_NAME, "已勾选北大法宝，请填写 Token。", parent=dlg)
+                return
+            if payload["jufa_enabled"] and not payload["jufa_api_key"]:
+                messagebox.showinfo(APP_NAME, "已勾选聚法，请填写 API Key。", parent=dlg)
+                return
+            try:
+                ai_assistant.save_mcp_settings(payload)
+                ai_assistant.write_mcp_config_file()
+            except ValueError as exc:
+                messagebox.showerror(APP_NAME, str(exc), parent=dlg)
+                return
+            dlg.destroy()
+            refresh_ai_status()
+            update_primary_action()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X, pady=(12, 0))
+        ttk.Button(btns, text="保存", command=save_and_close).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 8))
+        dlg.grab_set()
+        pkulaw_entry.focus_set()
+
+    def stop_ai_assistant() -> None:
+        job = ai_job_holder.get("job")
+        cancel = getattr(job, "cancel", None)
+        if callable(cancel):
+            cancel()
+            status_var.set("正在停止 AI 助手…")
 
     def refresh_office_engine_tip(force: bool = False) -> None:
         level, tip = check_office_converter(force=force)
@@ -10135,6 +10400,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             return "整理列表中的 PDF（不压缩画质，使用当前整理选项）"
         if tab == "convert":
             return ""
+        if tab == "ai":
+            return ""
         preset_lab = PRESET_LABELS.get(preset_key_var.get(), preset_key_var.get())
         return (
             f"按当前压缩设置处理（预设：{preset_lab}；"
@@ -10150,6 +10417,12 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             messagebox.showinfo(
                 APP_NAME,
                 "当前在「图片 / 办公文档」页。请先切到压缩/整理/合并/办案页，或只用本页转换按钮。",
+            )
+            return
+        if tab == "ai":
+            messagebox.showinfo(
+                APP_NAME,
+                "当前在「AI 助手」页。请填写需求后点底部「询问助手」。",
             )
             return
         if not iter_pdfs():
@@ -12202,7 +12475,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             if selected_only_var.get():
                 bits.append("仅选中项")
             summary_var.set("将执行：办案 · " + ("、".join(bits) if bits else "（请先勾选要做的项）"))
-        else:  # convert
+        elif tab == "convert":
             start_btn.configure(
                 text=f"开始转换 ({cn})" if cn else "开始转换"
             )
@@ -12223,7 +12496,179 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             else:
                 summary_var.set(f"将执行：办公文档转 PDF（{n_doc} 个）")
             office_engine_var.set(engine_tip)
+        elif tab == "ai":
+            start_btn.configure(text="询问助手")
+            tip_var.set("使用 DeepSeek 起草文书；可配置北大法宝、聚法 MCP 做检索核验")
+            n_files = len(files) if ai_include_files_var.get() else 0
+            key_ok = bool(ai_assistant.get_api_key())
+            mcp_bits = ai_assistant.mcp_status_bits()
+            summary_var.set(
+                "将执行：AI 助手"
+                + (f" · 附带 {n_files} 个文件" if n_files else " · 不附带列表文件")
+                + ("" if key_ok else " · 需先填写 API Key")
+                + ((" · MCP " + "、".join(mcp_bits)) if mcp_bits else "")
+            )
+            refresh_ai_status()
         refresh_result_btn_state()
+
+    def run_ai_assistant() -> None:
+        if busy.get():
+            return
+        if not ensure_can_process("使用 AI 助手"):
+            return
+        request = ai_prompt.get("1.0", tk.END).strip()
+        if not request:
+            messagebox.showinfo(APP_NAME, "请先填写要助手做的事。")
+            return
+        if not ai_assistant.get_api_key() and not prompt_ai_api_key():
+            return
+        if not ai_assistant.privacy_acked():
+            ok = messagebox.askyesno(
+                APP_NAME,
+                "AI 助手会把你填写的需求和所选案件材料发送到 DeepSeek。\n"
+                "若已配置法律检索 MCP，检索词还会发送到对应数据库。\n"
+                "请确认这些材料可以离开本机。\n\n是否继续？",
+            )
+            if not ok:
+                return
+            ai_assistant.set_privacy_acked(True)
+        st = ai_assistant.runtime_status()
+        if not st.claude_path:
+            messagebox.showerror(
+                APP_NAME,
+                "未找到本机 AI 运行环境。\n\n"
+                "请先完成本机 AI 组件安装，然后重新打开本程序。",
+            )
+            return
+        if not st.skill_ready:
+            messagebox.showerror(APP_NAME, "律师助手 skill 未能准备好，请检查程序是否完整。")
+            return
+        include_files = bool(ai_include_files_var.get())
+        materials = list(files) if include_files else []
+        if include_files and not materials:
+            if not messagebox.askyesno(
+                APP_NAME,
+                "已勾选把列表文件交给助手，但当前列表是空的。\n"
+                "是否仍继续，仅根据你填写的需求作答？",
+            ):
+                return
+        passwords: list[str] = []
+        current_pw = open_password_var.get()
+        if current_pw:
+            passwords.append(current_pw)
+        for item in remembered_passwords:
+            if item and item not in passwords:
+                passwords.append(item)
+        if materials:
+            kept: list[Path] = []
+            for path in materials:
+                if path.suffix.lower() != ".pdf":
+                    kept.append(path)
+                    continue
+                info = file_security.get(path) or inspect_pdf_security(path)
+                if not info.needs_password:
+                    kept.append(path)
+                    continue
+                unlocked = False
+                for cand in passwords:
+                    try:
+                        _open_doc(path, cand).close()
+                        unlocked = True
+                        break
+                    except PasswordRequiredError:
+                        continue
+                    except Exception:
+                        break
+                if unlocked:
+                    kept.append(path)
+                    continue
+                pw, remember = ask_open_password(path, wrong=bool(passwords))
+                if pw is None:
+                    return
+                if pw == "":
+                    log_line("AI 助手跳过需密码文件：" + path.name)
+                    continue
+                if remember and pw not in remembered_passwords:
+                    remembered_passwords.append(pw)
+                if pw not in passwords:
+                    passwords.append(pw)
+                open_password_var.set(pw)
+                kept.append(path)
+            materials = kept
+        out_dir = ai_assistant.default_output_dir(get_selected_out_dir(), materials)
+        job = ai_assistant.AiJob()
+        ai_job_holder["job"] = job
+        set_busy(True)
+        ai_stop_btn.configure(state=tk.NORMAL)
+        prog.configure(mode="indeterminate")
+        prog.start(12)
+        status_var.set("AI 助手正在工作…")
+        set_ai_reply("正在处理，请稍候。较长文书可能需要几分钟。")
+        log_line("AI 助手开始工作。输出目录：" + str(out_dir))
+
+        def on_progress(msg: str) -> None:
+            shown = _ai_gui_text(msg)
+
+            def apply(m: str = shown) -> None:
+                status_var.set(m[:80])
+                log_line(m)
+                set_ai_reply("正在处理，请稍候。较长文书可能需要几分钟。\n" + m)
+
+            root.after(0, apply)
+
+        def worker() -> None:
+            result = job.run(
+                request,
+                materials,
+                out_dir,
+                password=open_password_var.get(),
+                passwords=passwords,
+                on_progress=on_progress,
+            )
+
+            def done() -> None:
+                try:
+                    prog.stop()
+                except Exception:
+                    pass
+                prog.configure(mode="determinate")
+                prog["value"] = 0
+                ai_stop_btn.configure(state=tk.DISABLED)
+                ai_job_holder["job"] = None
+                set_busy(False)
+                reply_text = result.reply or result.error or "没有返回内容。"
+                usage_text = ai_assistant.format_token_usage(result.usage)
+                if usage_text:
+                    reply_text = reply_text.rstrip() + "\n\n" + usage_text
+                set_ai_reply(reply_text)
+                if result.outputs:
+                    remember_outputs(result.outputs)
+                elif result.output_dir:
+                    remember_outputs([result.output_dir])
+                if result.ok:
+                    status_var.set("AI 助手已完成。")
+                    log_line("AI 助手完成。")
+                    if result.outputs:
+                        offer_reveal_after_done(
+                            "AI 助手已完成，生成 "
+                            + str(len(result.outputs))
+                            + " 个文件。",
+                            result.outputs,
+                        )
+                    else:
+                        messagebox.showinfo(APP_NAME, "AI 助手已完成。请查看本页回复。")
+                else:
+                    status_var.set("AI 助手未完成。")
+                    err_text = _ai_gui_text(result.error or "未知错误")
+                    log_line("AI 助手失败：" + err_text)
+                    messagebox.showerror(
+                        APP_NAME,
+                        (result.error and err_text or "AI 助手运行失败。")[:1500],
+                    )
+
+            root.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def run_primary_action_impl() -> None:
         if busy.get():
@@ -12239,6 +12684,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             apply_page_tools_only()
         elif tab == "lawyer":
             run_lawyer_primary()
+        elif tab == "ai":
+            run_ai_assistant()
         else:
             run_convert_primary()
 
@@ -12419,6 +12866,8 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
             update_merge_thumb()
         if current_tab_key() == "convert":
             refresh_office_engine_tip()
+        if current_tab_key() == "ai":
+            refresh_ai_status()
 
     globals_ui["update_primary_action_impl"] = update_primary_action_impl
     globals_ui["run_primary_action_impl"] = run_primary_action_impl
@@ -12449,6 +12898,7 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
         case_folder_var,
         selected_only_var,
         redact_preview_var,
+        ai_include_files_var,
     ):
         try:
             var.trace_add("write", lambda *_: update_primary_action())
@@ -12468,6 +12918,14 @@ def run_gui(initial_files: Optional[list[str]] = None) -> int:
     convert_btn.configure(command=add_convert_files)
     images_pdf_btn.configure(command=run_images_to_pdf)
     office_pdf_btn.configure(command=run_office_to_pdf)
+    ai_set_key_btn.configure(command=prompt_ai_api_key)
+    ai_clear_key_btn.configure(command=clear_ai_api_key)
+    ai_open_key_btn.configure(command=open_deepseek_platform)
+    ai_mcp_btn.configure(command=prompt_ai_mcp_settings)
+    ai_pkulaw_btn.configure(command=open_pkulaw_console)
+    ai_jufa_btn.configure(command=open_jufa_profile)
+    ai_stop_btn.configure(command=stop_ai_assistant)
+    refresh_ai_status()
     tools_apply_btn.configure(command=apply_page_tools_only)
     root.bind("<Command-Return>", run_primary_action)
     root.bind("<Control-Return>", run_primary_action)
@@ -12894,11 +13352,63 @@ def _strip_macos_launch_args(argv: list[str]) -> list[str]:
     return cleaned
 
 
+def _restore_cli_stdio() -> None:
+    """窗口版打包程序被当作命令行调用时，尽量接回标准输入输出。"""
+    if sys.stdout is not None and sys.stderr is not None and sys.stdin is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import msvcrt
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.AttachConsole(-1)
+            mapping = (
+                (-10, "stdin", "r"),
+                (-11, "stdout", "w"),
+                (-12, "stderr", "w"),
+            )
+            for handle_id, attr, mode in mapping:
+                if getattr(sys, attr) is not None:
+                    continue
+                handle = kernel32.GetStdHandle(handle_id)
+                if not handle or handle == -1:
+                    continue
+                fd = msvcrt.open_osfhandle(handle, 0)
+                setattr(
+                    sys,
+                    attr,
+                    os.fdopen(fd, mode, encoding="utf-8", errors="replace"),
+                )
+        except Exception:
+            pass
+    for attr, mode in (("stdin", "r"), ("stdout", "w"), ("stderr", "w")):
+        if getattr(sys, attr) is not None:
+            continue
+        try:
+            fd = {"stdin": 0, "stdout": 1, "stderr": 2}[attr]
+            setattr(sys, attr, os.fdopen(fd, mode, encoding="utf-8", errors="replace", closefd=False))
+        except Exception:
+            pass
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     raw_argv = _strip_macos_launch_args(list(sys.argv[1:] if argv is None else argv))
-
+    if getattr(sys, "frozen", False) and raw_argv and str(raw_argv[0]).startswith("-"):
+        _restore_cli_stdio()
+    if raw_argv and raw_argv[0] == "--run-legal-script":
+        if sys.stdout is None:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        if sys.stderr is None:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        return ai_assistant.run_legal_script(raw_argv[1:])
     parser = build_parser()
     args = parser.parse_args(raw_argv)
+
+    if getattr(args, "ai_self_check", False):
+        _restore_cli_stdio()
+        print(ai_assistant.self_check_text())
+        return 0
 
     # 打包版无控制台窗口时（如直接把文件拖到 .exe / .app 图标上），在图形界面中打开
     if getattr(sys, "frozen", False) and sys.stdout is None:
